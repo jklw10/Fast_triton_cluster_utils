@@ -1,15 +1,21 @@
 # cluster_bench.py
 """
 Harness for Multi-Task Drift Reprojection, Fixed-K, K-Vars, and K-Finder Benchmarks.
+Features:
+- Complete Poincaré and Spherical geometry support across all suites.
+- Declarative dependency-aware filtering (--filter / --match / -m).
+- Deterministic vs Tangent-Noise probing comparison with data_seed x algo_seed stability checks.
 """
 from __future__ import annotations
 import argparse
 from collections import defaultdict
 import math
+import re
 import time
 import torch
 import torch.nn.functional as F
 
+from triton_utils import to_softsign_ball
 from triton_clusters import (
     kmeans_v11,
     kvars_fit,
@@ -22,8 +28,6 @@ from triton_clusters import (
 )
 
 from cluster_baselines import (
-    adjusted_rand_index,
-    normalized_mutual_info,
     diag_gmm_nll,
     compute_token_overlap,
     evaluate_quantization,
@@ -39,74 +43,60 @@ from cluster_baselines import (
     run_gmeans,
     run_silhouette_sweep,
 )
+from bench_utils import (
+    adjusted_rand_index,
+    normalized_mutual_info,
+    add_seed_args,
+    resolve_seeds,
+    mean_err,
+    fmt_stat,
+    fmt_k,
+    fmt_cos_match,
+    seed_desc,
+)
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 torch.set_float32_matmul_precision("high")
 
 
-# =====================================================================
-# Aggregation & Formatting Helpers
-# =====================================================================
-
-def _resolve_seeds(args) -> list[int]:
-    if args.seeds:
-        return list(args.seeds)
-    return [args.seed + i for i in range(max(1, args.num_seeds))]
-
-
-def _mean_err(vals: list[float], err_mode: str = "std") -> tuple[float, float]:
-    t = torch.tensor(vals, dtype=torch.float64)
-    mean = float(t.mean().item())
-    if len(vals) <= 1:
-        return mean, 0.0
-    std = float(t.std(unbiased=True).item())
-    err = std / math.sqrt(len(vals)) if err_mode == "sem" else std
-    return mean, err
-def _fmt_stat(
-    vals: list[float],
-    fmt: str = ".4f",
-    err_mode: str = "std",
-    mean_w: int = 0,
-    err_w: int = 0,
-    suffix: str = "",
-) -> str:
-    mean, err = _mean_err(vals, err_mode)
-    mean_s = f"{mean:{fmt}}"
-    if mean_w > 0:
-        mean_s = f"{mean_s:>{mean_w}}"
-    if len(vals) <= 1:
-        return f"{mean_s}{suffix}"
-    err_fmt = fmt.lstrip("+- ")
-    err_s = f"{err:{err_fmt}}"
-    if err_w > 0:
-        err_s = f"{err_s:>{err_w}}"
-    return f"{mean_s} ± {err_s}{suffix}"
-
-def _fmt_k(
-    vals: list[float],
-    err_mode: str = "std",
-    mean_w: int = 4,
-    err_w: int = 4,
-) -> str:
-    if len(vals) <= 1:
-        return f"{int(round(vals[0]))}"
-    if all(v == vals[0] for v in vals):
-        return f"{int(round(vals[0])):>{mean_w}d}" + " " * (3 + err_w)
-    mean, err = _mean_err(vals, err_mode)
-    return f"{mean:>{mean_w}.1f} ± {err:>{err_w}.1f}"
+def _matches_filter(name: str, pattern: str | None) -> bool:
+    if not pattern:
+        return True
+    try:
+        return bool(re.search(pattern, name, re.IGNORECASE))
+    except re.error:
+        return pattern.lower() in name.lower()
 
 
-def _fmt_cos_match(cos_vals: list[float], ms_vals: list[float], err_mode: str = "std") -> str:
-    c_mean, c_err = _mean_err(cos_vals, err_mode)
-    t_mean, _ = _mean_err(ms_vals, err_mode)
-    if len(cos_vals) <= 1:
-        return f"{c_mean:+.3f} ({t_mean:4.2f}ms)"
-    return f"{c_mean:+.3f} ± {c_err:.3f} ({t_mean:4.2f}ms)"
+def _resolve_active(
+    labels: list[str],
+    pattern: str | None,
+    deps: dict[str, tuple[str, ...]] | None = None,
+) -> tuple[list[str], set[str]]:
+    """Returns (visible_labels_to_print, full_run_set_including_transitive_deps)."""
+    visible = [lbl for lbl in labels if _matches_filter(lbl, pattern)]
+    run_set = set(visible)
+    if deps:
+        changed = True
+        while changed:
+            changed = False
+            for lbl in list(run_set):
+                for req in deps.get(lbl, ()):
+                    if req not in run_set:
+                        run_set.add(req)
+                        changed = True
+    return visible, run_set
 
-def _seed_desc(seeds: list[int], err_mode: str) -> str:
-    if len(seeds) == 1:
-        return f"Seed: {seeds[0]}"
-    return f"Seeds: {len(seeds)} {seeds} | Stats: mean±{err_mode}"
+
+def _pairwise_seed_ari(preds: list[torch.Tensor]) -> float | None:
+    if len(preds) < 2:
+        return None
+    vals = [
+        adjusted_rand_index(preds[i], preds[j])
+        for i in range(len(preds))
+        for j in range(i + 1, len(preds))
+    ]
+    return sum(vals) / len(vals)
 
 
 # =====================================================================
@@ -351,15 +341,18 @@ def generate_labeled_task(task_id: int, N: int, D: int, K: int, drift_scale: flo
 # =====================================================================
 # Benchmark Suites
 # =====================================================================
+
 def benchmark_reproj(args):
     N, D, K, SUB_N = args.n, args.d, args.k, args.sub_n
     tasks = args.tasks or [1, 2, 3, 4, 5]
-    seeds = _resolve_seeds(args)
+    seeds = resolve_seeds(args)
     err_mode = args.err
     multi = len(seeds) > 1
 
     base_cold_fn = (
-        lambda x, k, sph, s: kmeans_v11(x, k=k, sub_n=SUB_N, spherical=sph, use_graph=True, seed=s)[0]
+        (lambda x, k, sph: run_engine_v11_triton(x, k, sub_n=SUB_N) if not sph else kmeans_v11(x, k=k, sub_n=SUB_N, metric="spherical", use_graph=True)[0])
+        if run_engine_v11_triton is not None
+        else (lambda x, k, sph: kmeans_v11(x, k=k, sub_n=SUB_N, metric=("spherical" if sph else "euclidean"), use_graph=True)[0])
     )
 
     dummy = torch.randn(min(N, SUB_N), D, device=device)
@@ -367,18 +360,18 @@ def benchmark_reproj(args):
     c_dum = torch.randn(K, D, device=device)
     c_dum_sph = F.normalize(c_dum, dim=-1)
 
-    _ = base_cold_fn(dummy, K, False, args.seed)
-    _ = kmeans_v11(dummy, k=K, sub_n=SUB_N, spherical=False, use_graph=True, seed=args.seed)
-    _ = kmeans_v11(dummy, k=K, sub_n=SUB_N, spherical=False, use_graph=False, seed=args.seed)
+    _ = base_cold_fn(dummy, K, False)
+    _ = kmeans_v11(dummy, k=K, sub_n=SUB_N, metric="euclidean", use_graph=True)[0]
+    _ = kmeans_v11(dummy, k=K, sub_n=SUB_N, metric="poincare", use_graph=True)[0]
     if 2 in tasks:
-        _ = kmeans_v11(dummy_sph, k=K, sub_n=SUB_N, spherical=True, use_graph=True, seed=args.seed)
-        _ = kmeans_v11(dummy_sph, k=K, sub_n=SUB_N, spherical=True, use_graph=False, seed=args.seed)
+        _ = kmeans_v11(dummy_sph, k=K, sub_n=SUB_N, metric="spherical", use_graph=True)[0]
     for st in (1, 2):
-        _ = triton_reproject_lloyd_step(dummy, c_dum, steps=st, sub_n=SUB_N, spherical=False)
-        _ = triton_reproject_engine_step(dummy, c_dum, sub_n=SUB_N, steps=st, spherical=False)
+        _ = triton_reproject_lloyd_step(dummy, c_dum, steps=st, sub_n=SUB_N, metric="euclidean")
+        _ = triton_reproject_lloyd_step(dummy, c_dum, steps=st, sub_n=SUB_N, metric="poincare")
+        _ = triton_reproject_engine_step(dummy, c_dum, sub_n=SUB_N, steps=st, metric="euclidean")
         if 2 in tasks:
-            _ = triton_reproject_lloyd_step(dummy_sph, c_dum_sph, steps=st, sub_n=SUB_N, spherical=True)
-            _ = triton_reproject_engine_step(dummy_sph, c_dum_sph, sub_n=SUB_N, steps=st, spherical=True)
+            _ = triton_reproject_lloyd_step(dummy_sph, c_dum_sph, steps=st, sub_n=SUB_N, metric="spherical")
+            _ = triton_reproject_engine_step(dummy_sph, c_dum_sph, sub_n=SUB_N, steps=st, metric="spherical")
     _ = run_lloyd_cublas(dummy, K, iters=1)
     _ = unscramble_hungarian_cosine(c_dum, c_dum)
     _ = unscramble_greedy_bipartite(c_dum, c_dum)
@@ -390,31 +383,38 @@ def benchmark_reproj(args):
     w_cos = 14 if multi else 9
     w_ovr = 13 if multi else 8
     w_match = 23 if multi else 16
-    line_w = 38 + 4 + w_ms + w_mse + w_sph + w_cos + w_ovr + 2 * w_match + 24
+    line_w = 40 + 4 + w_ms + w_mse + w_sph + w_cos + w_ovr + 2 * w_match + 24
 
-    print("=" * line_w)
-    print(f" ENGINE V11 MULTI-TASK DRIFT & REPROJECTION BENCHMARK (N={N:,} | D={D} | K={K} | sub_n={SUB_N:,})")
-    print(f" Hardware: {torch.cuda.get_device_name(0)} | Base Fitter: 'kmeans_v11' | {_seed_desc(seeds, err_mode)}")
-    print("=" * line_w)
+    print(f" MULTI-TASK DRIFT & REPROJECTION BENCHMARK (N={N:,} | D={D} | K={K} | sub_n={SUB_N:,})")
+    print(f" Hardware: {torch.cuda.get_device_name(0)} | Filter: {args.filter or 'ALL'} | {seed_desc(seeds, err_mode)}")
+  
 
     for task_id in tasks:
         is_sph = (task_id == 2)
-        methods = [
-            ("Triton Lloyd Reproj (1 pass)",       "Warm", False, lambda x, c, s: triton_reproject_lloyd_step(x, c, steps=1, sub_n=SUB_N, spherical=False)),
-            ("Triton Lloyd Reproj (2 passes)",     "Warm", False, lambda x, c, s: triton_reproject_lloyd_step(x, c, steps=2, sub_n=SUB_N, spherical=False)),
-            ("Triton Engine Reproj (1 step)",      "Warm", False, lambda x, c, s: triton_reproject_engine_step(x, c, sub_n=SUB_N, steps=1, spherical=False)),
-            ("Triton Engine Reproj (2 passes)",    "Warm", False, lambda x, c, s: triton_reproject_engine_step(x, c, sub_n=SUB_N, steps=2, spherical=False)),
-            ("CuBLAS Lloyd Warm (1 pass, full)",   "Warm", False, lambda x, c, s: run_lloyd_cublas(x, K, iters=1, init_C=c)),
-            ("kmeans_v11 Cold (CUDA Graph)",       "Cold", False, lambda x, c, s: kmeans_v11(x, k=K, sub_n=SUB_N, spherical=False, use_graph=True, seed=s)[0]),
-            ("kmeans_v11 Cold (eager)",            "Cold", False, lambda x, c, s: kmeans_v11(x, k=K, sub_n=SUB_N, spherical=False, use_graph=False, seed=s)[0]),
-            ("e-means Cold (1.0 ep)",              "Cold", False, lambda x, c, s: run_original_emeans(x, K, epochs=1.0, init_C=None)),
-            ("CuBLAS Lloyd Cold (15 iters)",       "Cold", False, lambda x, c, s: run_lloyd_cublas(x, K, iters=15, init_C=None)),
+        all_methods = [
+            ("Triton Lloyd Reproj (1 pass)",       "Warm", False, lambda x, c: triton_reproject_lloyd_step(x, c, steps=1, sub_n=SUB_N, metric="euclidean")),
+            ("Triton Lloyd Reproj (2 passes)",     "Warm", False, lambda x, c: triton_reproject_lloyd_step(x, c, steps=2, sub_n=SUB_N, metric="euclidean")),
+            ("Triton Lloyd Reproj (poincare, 2p)", "Warm", False, lambda x, c: triton_reproject_lloyd_step(x, c, steps=2, sub_n=SUB_N, metric="poincare")),
+            ("Triton Engine Reproj (1 step)",      "Warm", False, lambda x, c: triton_reproject_engine_step(x, c, sub_n=SUB_N, steps=1, metric="euclidean")),
+            ("Triton Engine Reproj (2 passes)",    "Warm", False, lambda x, c: triton_reproject_engine_step(x, c, sub_n=SUB_N, steps=2, metric="euclidean")),
+            ("CuBLAS Lloyd Warm (1 pass, full)",   "Warm", False, lambda x, c: run_lloyd_cublas(x, K, iters=1, init_C=c)),
+            ("kmeans_v11 Cold (CUDA Graph)",       "Cold", False, lambda x, c: kmeans_v11(x, k=K, sub_n=SUB_N, metric="euclidean", use_graph=True)[0]),
+            ("kmeans_v11 Cold (poincare, Graph)",  "Cold", False, lambda x, c: kmeans_v11(x, k=K, sub_n=SUB_N, metric="poincare", use_graph=True)[0]),
+            ("kmeans_v11 Cold (eager)",            "Cold", False, lambda x, c: kmeans_v11(x, k=K, sub_n=SUB_N, metric="euclidean", use_graph=False)[0]),
+            ("e-means Cold (1.0 ep)",              "Cold", False, lambda x, c: run_original_emeans(x, K, epochs=1.0, init_C=None)),
+            ("CuBLAS Lloyd Cold (15 iters)",       "Cold", False, lambda x, c: run_lloyd_cublas(x, K, iters=15, init_C=None)),
         ]
+        if run_engine_v11_triton is not None:
+            all_methods.insert(6, ("Engine v11 Cold (CUDA Graph)", "Cold", False, lambda x, c: run_engine_v11_triton(x, K, sub_n=SUB_N)))
         if is_sph:
-            methods.insert(4, ("Triton Lloyd Reproj (sph=True, 2p)",  "Warm", True, lambda x, c, s: triton_reproject_lloyd_step(x, c, steps=2, sub_n=SUB_N, spherical=True)))
-            methods.insert(5, ("Triton Engine Reproj (sph=True, 1s)", "Warm", True, lambda x, c, s: triton_reproject_engine_step(x, c, sub_n=SUB_N, steps=1, spherical=True)))
-            methods.insert(6, ("Triton Engine Reproj (sph=True, 2p)", "Warm", True, lambda x, c, s: triton_reproject_engine_step(x, c, sub_n=SUB_N, steps=2, spherical=True)))
-            methods.insert(7, ("kmeans_v11 Cold (sph=True, Graph)",   "Cold", True, lambda x, c, s: kmeans_v11(x, k=K, sub_n=SUB_N, spherical=True, use_graph=True, seed=s)[0]))
+            all_methods.insert(4, ("Triton Lloyd Reproj (sph=True, 2p)",  "Warm", True, lambda x, c: triton_reproject_lloyd_step(x, c, steps=2, sub_n=SUB_N, metric="spherical")))
+            all_methods.insert(5, ("Triton Engine Reproj (sph=True, 1s)", "Warm", True, lambda x, c: triton_reproject_engine_step(x, c, sub_n=SUB_N, steps=1, metric="spherical")))
+            all_methods.insert(6, ("Triton Engine Reproj (sph=True, 2p)", "Warm", True, lambda x, c: triton_reproject_engine_step(x, c, sub_n=SUB_N, steps=2, metric="spherical")))
+            all_methods.insert(7, ("kmeans_v11 Cold (sph=True, Graph)",   "Cold", True, lambda x, c: kmeans_v11(x, k=K, sub_n=SUB_N, metric="spherical", use_graph=True)[0]))
+
+        methods = [m for m in all_methods if _matches_filter(m[0], args.filter)]
+        if not methods:
+            continue
 
         title = ""
         base_stats = defaultdict(list)
@@ -426,7 +426,7 @@ def benchmark_reproj(args):
             torch.manual_seed(s)
             torch.cuda.synchronize()
             t0 = time.perf_counter()
-            C_base = base_cold_fn(X_base, K, is_sph, s)
+            C_base = base_cold_fn(X_base, K, is_sph)
             torch.cuda.synchronize()
             base_stats["time"].append((time.perf_counter() - t0) * 1000.0)
             base_stats["base_mse"].append(evaluate_quantization(X_base, C_base, spherical=False))
@@ -444,11 +444,14 @@ def benchmark_reproj(args):
                 torch.manual_seed(s)
                 torch.cuda.synchronize()
                 t0 = time.perf_counter()
-                C_cand = fn(X_drift, C_base, s)
+                C_cand = fn(X_drift, C_base)
                 torch.cuda.synchronize()
                 fit_ms = (time.perf_counter() - t0) * 1000.0
 
-                mse = evaluate_quantization(X_drift, C_cand, spherical=False)
+                is_poinc = "poincare" in name.lower()
+                X_ev_mse = to_softsign_ball(X_drift, ball_scale=1.0)[0] if is_poinc else X_drift
+
+                mse = evaluate_quantization(X_ev_mse, C_cand, spherical=False)
                 sph_mse = evaluate_quantization(X_drift, C_cand, spherical=True)
                 raw_cos = float(F.cosine_similarity(C_base, C_cand, dim=-1).mean().item())
                 raw_ovr = compute_token_overlap(audit_sub, C_base, C_cand, spherical_ref=is_sph, spherical_cand=m_sph)
@@ -475,55 +478,56 @@ def benchmark_reproj(args):
 
         print(f"\n>>> {title}")
         print(
-            f"    Initial Fit (t=0): {_fmt_stat(base_stats['time'], '.1f', err_mode)} ms | "
-            f"Base MSE: {_fmt_stat(base_stats['base_mse'], '.4f', err_mode)} | "
-            f"Base Sph-MSE: {_fmt_stat(base_stats['base_sph'], '.4f', err_mode)}"
+            f"    Initial Fit (t=0): {fmt_stat(base_stats['time'], '.1f', err_mode)} ms | "
+            f"Base MSE: {fmt_stat(base_stats['base_mse'], '.4f', err_mode)} | "
+            f"Base Sph-MSE: {fmt_stat(base_stats['base_sph'], '.4f', err_mode)}"
         )
         print(
             f"    Frozen Codebook on X_drift: "
-            f"MSE = {_fmt_stat(base_stats['frz_mse'], '.4f', err_mode)} | "
-            f"Sph-MSE = {_fmt_stat(base_stats['frz_sph'], '.4f', err_mode)} (No update)"
+            f"MSE = {fmt_stat(base_stats['frz_mse'], '.4f', err_mode)} | "
+            f"Sph-MSE = {fmt_stat(base_stats['frz_sph'], '.4f', err_mode)} (No update)"
         )
         print("-" * line_w)
         print(
-            f"{'Method':<38} | {'Type':<4} | {'Fit ms':<{w_ms}} | {'MSE':<{w_mse}} | {'Sph-MSE':<{w_sph}} | "
+            f"{'Method':<40} | {'Type':<4} | {'Fit ms':<{w_ms}} | {'MSE':<{w_mse}} | {'Sph-MSE':<{w_sph}} | "
             f"{'Raw Cos':<{w_cos}} | {'Raw Ovr%':<{w_ovr}} | {'Hung Cos (ms)':<{w_match}} | {'Greedy (ms)'}"
         )
         print("-" * line_w)
 
         for name, m_type, _, _ in methods:
             st = m_stats[name]
-            rc_mean, _ = _mean_err(st["raw_cos"], err_mode)
+            rc_mean, _ = mean_err(st["raw_cos"], err_mode)
             if m_type == "Warm" or rc_mean > 0.3:
-                raw_cos_str = _fmt_stat(st["raw_cos"], "+.3f", err_mode, 6 if multi else 0, 5 if multi else 0)
+                raw_cos_str = fmt_stat(st["raw_cos"], "+.3f", err_mode, 6 if multi else 0, 5 if multi else 0)
             else:
                 raw_cos_str = "SCRAMBLED"
             print(
-                f"{name:<38} | {m_type:<4} | "
-                f"{_fmt_stat(st['fit_ms'], '.2f', err_mode, 7 if multi else 0, 6 if multi else 0):<{w_ms}} | "
-                f"{_fmt_stat(st['mse'], '.4f', err_mode, 9 if multi else 0, 8 if multi else 0):<{w_mse}} | "
-                f"{_fmt_stat(st['sph_mse'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sph}} | "
+                f"{name:<40} | {m_type:<4} | "
+                f"{fmt_stat(st['fit_ms'], '.2f', err_mode, 7 if multi else 0, 6 if multi else 0):<{w_ms}} | "
+                f"{fmt_stat(st['mse'], '.4f', err_mode, 9 if multi else 0, 8 if multi else 0):<{w_mse}} | "
+                f"{fmt_stat(st['sph_mse'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sph}} | "
                 f"{raw_cos_str:<{w_cos}} | "
-                f"{_fmt_stat(st['raw_ovr'], '.1f', err_mode, 5 if multi else 0, 4 if multi else 0, '%'):<{w_ovr}} | "
-                f"{_fmt_cos_match(st['hung_cos'], st['t_hung'], err_mode):<{w_match}} | "
-                f"{_fmt_cos_match(st['greedy_cos'], st['t_greedy'], err_mode)}"
+                f"{fmt_stat(st['raw_ovr'], '.1f', err_mode, 5 if multi else 0, 4 if multi else 0, '%'):<{w_ovr}} | "
+                f"{fmt_cos_match(st['hung_cos'], st['t_hung'], err_mode):<{w_match}} | "
+                f"{fmt_cos_match(st['greedy_cos'], st['t_greedy'], err_mode)}"
             )
 
 
 def benchmark_kmeans(args):
     N, D, K, SUB_N = args.n, args.d, args.k, args.sub_n
     tasks = args.tasks or [1, 2, 3, 4, 6, 7]
-    seeds = _resolve_seeds(args)
+    seeds = resolve_seeds(args)
     err_mode = args.err
     multi = len(seeds) > 1
 
     dummy = torch.randn(min(N, SUB_N), D, device=device)
     dummy_sph = F.normalize(dummy, dim=-1)
     for use_g in (True, False):
-        kmeans_v11(dummy, k=K, sub_n=SUB_N, use_graph=use_g, seed=args.seed)
-        kmeans_v11(dummy, k=K, sub_n=SUB_N, robust_cap_q=0.95, use_graph=use_g, seed=args.seed)
-        kmeans_v11(dummy_sph, k=K, sub_n=SUB_N, spherical=True, use_graph=use_g, seed=args.seed)
-    
+        _ = kmeans_v11(dummy, k=K, sub_n=SUB_N, metric="euclidean", use_graph=use_g)
+        _ = kmeans_v11(dummy, k=K, sub_n=SUB_N, metric="poincare", use_graph=use_g)
+        _ = kmeans_v11(dummy_sph, k=K, sub_n=SUB_N, metric="spherical", use_graph=use_g)
+    if run_engine_v11_triton is not None:
+        _ = run_engine_v11_triton(dummy, k=K, sub_n=SUB_N)
     _ = run_lloyd_cublas(dummy, K, iters=1)
     _ = kmeans_pp_init(dummy, K, seed=args.seed)
     torch.cuda.synchronize()
@@ -532,33 +536,42 @@ def benchmark_kmeans(args):
     w_mse = 20 if multi else 13
     w_sph = 15 if multi else 9
     w_sc = 15 if multi else 7
-    line_w = 38 + w_ms + w_mse + w_sph + 2 * w_sc + 15
+    line_w = 40 + w_ms + w_mse + w_sph + 2 * w_sc + 15
 
-    print("=" * line_w)
     print(f" FIXED-K CLUSTERING BENCHMARK (N={N:,} | D={D} | K={K} | sub_n={SUB_N:,})")
-    print(f" Hardware: {torch.cuda.get_device_name(0)} | {_seed_desc(seeds, err_mode)}")
-    print("=" * line_w)
+    print(f" Hardware: {torch.cuda.get_device_name(0)} | Filter: {args.filter or 'ALL'} | {seed_desc(seeds, err_mode)}")
+
 
     for tid in tasks:
         is_sph = (tid == 6)
-        methods = [
-            ("kmeans_v11 (CUDA Graph)",            lambda x, s: kmeans_v11(x, k=K, sub_n=SUB_N, spherical=False, robust_cap_q=None, use_graph=True, seed=s)[:2]),
-            ("kmeans_v11 (graph, cap=0.95)",       lambda x, s: kmeans_v11(x, k=K, sub_n=SUB_N, spherical=False, robust_cap_q=0.95, use_graph=True, seed=s)[:2]),
-            ("kmeans_v11 (eager)",                 lambda x, s: kmeans_v11(x, k=K, sub_n=SUB_N, spherical=False, robust_cap_q=None, use_graph=False, seed=s)[:2]),
-            ("K-Means++ + CuBLAS Lloyd (15 it)",   lambda x, s: (lambda c: (c, assign_euclidean(x, c)))(run_lloyd_cublas(x, K, iters=15, init_C=kmeans_pp_init(x, K, seed=s)))),
-            ("CuBLAS Lloyd Random Init (15 it)",   lambda x, s: (lambda c: (c, assign_euclidean(x, c)))(run_lloyd_cublas(x, K, iters=15))),
-            ("e-means (1.0 ep)",                   lambda x, s: (lambda c: (c, assign_euclidean(x, c)))(run_original_emeans(x, K, epochs=1.0))),
+        all_methods = [
+            ("kmeans_v11 (CUDA Graph)",            lambda x, s: kmeans_v11(x, k=K, sub_n=SUB_N, metric="euclidean", robust_cap_q=None, use_graph=True)),
+            ("kmeans_v11 + polish(3)",             lambda x, s: kmeans_v11(x, k=K, sub_n=SUB_N, metric="euclidean", polish_steps=3, use_graph=True)),
+            ("kmeans_v11 (graph, cap=0.95)",       lambda x, s: kmeans_v11(x, k=K, sub_n=SUB_N, metric="euclidean", robust_cap_q=0.95, use_graph=True)),
+            ("kmeans_v11 (eager)",                 lambda x, s: kmeans_v11(x, k=K, sub_n=SUB_N, metric="euclidean", robust_cap_q=None, use_graph=False)),
+            ("kmeans_v11 (graph, poincare)",       lambda x, s: kmeans_v11(x, k=K, sub_n=SUB_N, metric="poincare", use_graph=True)),
+            ("kmeans_v11 (poincare) + pol(3)",     lambda x, s: kmeans_v11(x, k=K, sub_n=SUB_N, metric="poincare", polish_steps=3, use_graph=True)),
+            ("K-Means++ + CuBLAS Lloyd (15 it)",   lambda x, s: (lambda c: (c, assign_euclidean(x, c), {}))(run_lloyd_cublas(x, K, iters=15, init_C=kmeans_pp_init(x, K, seed=s)))),
+            ("CuBLAS Lloyd Random Init (15 it)",   lambda x, s: (lambda c: (c, assign_euclidean(x, c), {}))(run_lloyd_cublas(x, K, iters=15))),
+            ("e-means (1.0 ep)",                   lambda x, s: (lambda c: (c, assign_euclidean(x, c), {}))(run_original_emeans(x, K, epochs=1.0))),
         ]
         if is_sph:
-            methods.insert(1, ("kmeans_v11 (graph, sph=True)", lambda x, s: kmeans_v11(x, k=K, sub_n=SUB_N, spherical=True, use_graph=True, seed=s)[:2]))
+            all_methods.insert(4, ("kmeans_v11 (graph, sph=True)", lambda x, s: kmeans_v11(x, k=K, sub_n=SUB_N, metric="spherical", use_graph=True)))
+            all_methods.insert(5, ("kmeans_v11 (sph=True) + pol(3)", lambda x, s: kmeans_v11(x, k=K, sub_n=SUB_N, metric="spherical", polish_steps=3, use_graph=True)))
+        if run_engine_v11_triton is not None:
+            all_methods.insert(1, ("run_engine_v11_triton (CUDA Graph)", lambda x, s: (lambda c: (c, assign_euclidean(x, c), {}))(run_engine_v11_triton(x, k=K, sub_n=SUB_N))))
         if args.sklearn:
             from sklearn.cluster import MiniBatchKMeans
             def _sk_mbk(x, s):
                 x_np = x[:min(x.shape[0], SUB_N)].cpu().numpy()
                 km = MiniBatchKMeans(n_clusters=K, batch_size=2048, n_init=3, random_state=s).fit(x_np)
                 C = torch.tensor(km.cluster_centers_, device=x.device, dtype=x.dtype)
-                return C, assign_euclidean(x, C)
-            methods.append(("sklearn MiniBatchKMeans (CPU)", _sk_mbk))
+                return C, assign_euclidean(x, C), {}
+            all_methods.append(("sklearn MiniBatchKMeans (CPU)", _sk_mbk))
+
+        methods = [m for m in all_methods if _matches_filter(m[0], args.filter)]
+        if not methods:
+            continue
 
         title = ""
         m_stats = {name: defaultdict(list) for name, _ in methods}
@@ -573,13 +586,19 @@ def benchmark_kmeans(args):
                 torch.manual_seed(s)
                 torch.cuda.synchronize()
                 t0 = time.perf_counter()
-                C, yp = fn(X_base, s)
+                res = fn(X_base, s)
                 torch.cuda.synchronize()
                 ms = (time.perf_counter() - t0) * 1000.0
 
+                C, yp = res[0], res[1]
+                info = res[2] if len(res) > 2 and isinstance(res[2], dict) else {}
+
+                is_poinc = "poincare" in name.lower() or info.get("metric") == "poincare"
+                X_ev_mse = to_softsign_ball(X_base[eval_slice], ball_scale=info.get("ball_scale"))[0] if is_poinc else X_base[eval_slice]
+
                 st = m_stats[name]
                 st["fit_ms"].append(ms)
-                st["mse"].append(evaluate_quantization(X_base[eval_slice], C, spherical=False))
+                st["mse"].append(evaluate_quantization(X_ev_mse, C, spherical=False))
                 st["sph_mse"].append(evaluate_quantization(X_base[eval_slice], C, spherical=True))
                 st["ari"].append(adjusted_rand_index(y_base[eval_slice], yp[eval_slice]))
                 st["nmi"].append(normalized_mutual_info(y_base[eval_slice], yp[eval_slice]))
@@ -590,7 +609,7 @@ def benchmark_kmeans(args):
         print(f"\n>>> {title}")
         print("-" * line_w)
         print(
-            f"{'Method':<38} | {'Fit ms':<{w_ms}} | {'Core/Full MSE':<{w_mse}} | "
+            f"{'Method':<40} | {'Fit ms':<{w_ms}} | {'Core/Full MSE':<{w_mse}} | "
             f"{'Sph-MSE':<{w_sph}} | {'ARI':<{w_sc}} | {'NMI':<{w_sc}}"
         )
         print("-" * line_w)
@@ -598,27 +617,26 @@ def benchmark_kmeans(args):
         for name, _ in methods:
             st = m_stats[name]
             print(
-                f"{name:<38} | "
-                f"{_fmt_stat(st['fit_ms'], '.2f', err_mode, 7 if multi else 0, 6 if multi else 0):<{w_ms}} | "
-                f"{_fmt_stat(st['mse'], '.4f', err_mode, 9 if multi else 0, 8 if multi else 0):<{w_mse}} | "
-                f"{_fmt_stat(st['sph_mse'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sph}} | "
-                f"{_fmt_stat(st['ari'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sc}} | "
-                f"{_fmt_stat(st['nmi'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sc}}"
+                f"{name:<40} | "
+                f"{fmt_stat(st['fit_ms'], '.2f', err_mode, 7 if multi else 0, 6 if multi else 0):<{w_ms}} | "
+                f"{fmt_stat(st['mse'], '.4f', err_mode, 9 if multi else 0, 8 if multi else 0):<{w_mse}} | "
+                f"{fmt_stat(st['sph_mse'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sph}} | "
+                f"{fmt_stat(st['ari'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sc}} | "
+                f"{fmt_stat(st['nmi'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sc}}"
             )
-
 
 def benchmark_kvars(args):
     N, D, K, SUB_N = args.n, args.d, args.k, args.sub_n
     tasks = args.tasks or [1, 2, 3, 4, 5, 7]
-    seeds = _resolve_seeds(args)
+    seeds = resolve_seeds(args)
     err_mode = args.err
     multi = len(seeds) > 1
     k_init = max(K * 2, 32)
     k_grid = sorted({max(2, K // 2), max(2, (3 * K) // 4), K, min(k_init, K + max(4, K // 2)), k_init})
 
     dummy = torch.randn(min(N, SUB_N), D, device=device)
-    M0, V0, w0, _, _ = kvars_fit(dummy, k_init=k_init, sub_n=SUB_N, seed=args.seed)
-    kvars_reproject_step(dummy, M0, V0, w0, sub_n=SUB_N, seed=args.seed)
+    M0, V0, w0, _, info0 = kvars_fit(dummy, k_init=k_init, sub_n=SUB_N)
+    _ = kvars_reproject_step(dummy, M0, V0, w0, sub_n=SUB_N, rank1_prev=info0.get("rank1"))
     torch.cuda.synchronize()
 
     w_ms = 16 if multi else 8
@@ -629,89 +647,78 @@ def benchmark_kvars(args):
     w_sph = 15 if multi else 9
     line_w = 44 + 6 + w_ms + w_k + 2 * w_sc + w_nll + w_mse + w_sph + 24
 
-    print("=" * line_w)
-    print(f" K-VARS (DIAGONAL GAUSSIAN + COLLISION MERGE) BENCHMARK (N={N:,} | D={D} | K*={K} | k_init={k_init})")
-    print(f" Hardware: {torch.cuda.get_device_name(0)} | {_seed_desc(seeds, err_mode)}")
-    print("=" * line_w)
+    LBL_BASE   = "kvars_fit (auto_merge=True)"
+    LBL_CAP    = "kvars_fit (auto_merge=True, cap=0.95)"
+    LBL_FIXED  = f"kvars_fit (auto_merge=False, K={K})"
+    LBL_GMM    = f"Diag-GMM Soft-EM (Fixed K={K})"
+    LBL_BIC    = "Diag-GMM + BIC Sweep (Auto-K)"
+    LBL_PRED   = "  -> kvars_predict on X_drift (Frozen)"
+    LBL_REPROJ = "  -> kvars_reproject_step on X_drift"
 
-    row_specs = [
-        ("kvars_fit (auto_merge=True)",             "AutoK"),
-        ("kvars_fit (auto_merge=True, cap=0.95)",   "AutoK"),
-        (f"kvars_fit (auto_merge=False, K={K})",    "FixedK"),
-        (f"Diag-GMM Soft-EM (Fixed K={K})",         "FixedK"),
-        ("Diag-GMM + BIC Sweep (Auto-K)",           "AutoK"),
-        ("  -> kvars_predict on X_drift (Frozen)",  "Drift"),
-        ("  -> kvars_reproject_step on X_drift",    "Warm"),
+    all_specs = [
+        (LBL_BASE,   "AutoK"),
+        (LBL_CAP,    "AutoK"),
+        (LBL_FIXED,  "FixedK"),
+        (LBL_GMM,    "FixedK"),
+        (LBL_BIC,    "AutoK"),
+        (LBL_PRED,   "Drift"),
+        (LBL_REPROJ, "Warm"),
     ]
+    deps = {LBL_PRED: (LBL_BASE,), LBL_REPROJ: (LBL_BASE,)}
+    visible, run_set = _resolve_active([lbl for lbl, _ in all_specs], args.filter, deps)
+    row_specs = [(lbl, typ) for (lbl, typ) in all_specs if lbl in visible]
+    if not row_specs:
+        return
+
+    def _run_base(Xb, yb, _Xd, _yd, _kb, _s, ctx):
+        Mk, Vk, wk, yk, infok = kvars_fit(Xb, k_init=k_init, em_iters=10, auto_merge=True, sub_n=SUB_N)
+        ctx["base"] = (Mk, Vk, wk, infok.get("rank1"))
+        return Xb, yb, Mk, Vk, wk, yk
+
+    runners = [
+        (LBL_BASE,   _run_base),
+        (LBL_CAP,    lambda Xb, yb, _Xd, _yd, _kb, _s, _c: (Xb, yb, *kvars_fit(Xb, k_init=k_init, em_iters=10, auto_merge=True, robust_cap_q=0.95, sub_n=SUB_N)[:4])),
+        (LBL_FIXED,  lambda Xb, yb, _Xd, _yd, kb, _s, _c: (Xb, yb, *kvars_fit(Xb, k_init=kb, em_iters=10, auto_merge=False, sub_n=SUB_N)[:4])),
+        (LBL_GMM,    lambda Xb, yb, _Xd, _yd, kb, s, _c: (Xb, yb, *run_diag_gmm_em(Xb, k=kb, max_iters=20, sub_n=SUB_N, seed=s)[:4])),
+        (LBL_BIC,    lambda Xb, yb, _Xd, _yd, _kb, s, _c: (Xb, yb, *run_diag_gmm_bic(Xb, k_candidates=k_grid, max_iters=18, sub_n=SUB_N, seed=s)[:4])),
+        (LBL_PRED,   lambda _Xb, _yb, Xd, yd, _kb, _s, ctx: (Xd, yd, ctx["base"][0], ctx["base"][1], ctx["base"][2], kvars_predict(Xd, ctx["base"][0], ctx["base"][1], ctx["base"][2], rank1=ctx["base"][3]))),
+        (LBL_REPROJ, lambda _Xb, _yb, Xd, yd, _kb, _s, ctx: (Xd, yd, *kvars_reproject_step(Xd, ctx["base"][0], ctx["base"][1], ctx["base"][2], em_iters=4, auto_merge=True, sub_n=SUB_N, rank1_prev=ctx["base"][3])[:4])),
+    ]
+
+    print(f" K-VARS (DIAGONAL GAUSSIAN + COLLISION MERGE) BENCHMARK (N={N:,} | D={D} | K*={K} | k_init={k_init})")
+    print(f" Hardware: {torch.cuda.get_device_name(0)} | Filter: {args.filter or 'ALL'} | {seed_desc(seeds, err_mode)}")
+ 
 
     for tid in tasks:
         title = ""
         m_stats = {label: defaultdict(list) for label, _ in row_specs}
-
-        def _record(label, ms, X_ev, y_ev, eval_slice, M, V, w, assign):
-            sl = eval_slice
-            st = m_stats[label]
-            st["fit_ms"].append(ms)
-            st["kf"].append(float(M.shape[0]))
-            st["ari"].append(adjusted_rand_index(y_ev[sl], assign[sl]))
-            st["nmi"].append(normalized_mutual_info(y_ev[sl], assign[sl]))
-            st["nll"].append(diag_gmm_nll(X_ev[sl], M, V, w))
-            st["mse"].append(evaluate_quantization(X_ev[sl], M, spherical=False))
-            st["sph_mse"].append(evaluate_quantization(X_ev[sl], M, spherical=True))
 
         for s in seeds:
             title, X_base, y_base, X_drift, y_drift, k_base, _, meta = generate_labeled_task(
                 tid, N, D, K, drift_scale=args.drift_scale, seed=s
             )
             eval_slice = slice(0, meta["n_core"]) if meta["outliers"] else slice(None)
+            ctx: dict = {}
 
-            torch.manual_seed(s)
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            Mk, Vk, wk, yk, _ = kvars_fit(X_base, k_init=k_init, em_iters=10, auto_merge=True, sub_n=SUB_N, seed=s)
-            torch.cuda.synchronize()
-            _record("kvars_fit (auto_merge=True)", (time.perf_counter() - t0) * 1000.0, X_base, y_base, eval_slice, Mk, Vk, wk, yk)
+            for label, fn in runners:
+                if label not in run_set:
+                    continue
+                torch.manual_seed(s)
+                torch.cuda.synchronize()
+                t0 = time.perf_counter()
+                X_ev, y_ev, M, V, w, assign = fn(X_base, y_base, X_drift, y_drift, k_base, s, ctx)
+                torch.cuda.synchronize()
+                ms = (time.perf_counter() - t0) * 1000.0
 
-            torch.manual_seed(s)
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            Mr, Vr, wr, yr, _ = kvars_fit(X_base, k_init=k_init, em_iters=10, auto_merge=True, robust_cap_q=0.95, sub_n=SUB_N, seed=s)
-            torch.cuda.synchronize()
-            _record("kvars_fit (auto_merge=True, cap=0.95)", (time.perf_counter() - t0) * 1000.0, X_base, y_base, eval_slice, Mr, Vr, wr, yr)
-
-            torch.manual_seed(s)
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            Mf, Vf, wf, yf, _ = kvars_fit(X_base, k_init=k_base, em_iters=10, auto_merge=False, sub_n=SUB_N, seed=s)
-            torch.cuda.synchronize()
-            _record(f"kvars_fit (auto_merge=False, K={K})", (time.perf_counter() - t0) * 1000.0, X_base, y_base, eval_slice, Mf, Vf, wf, yf)
-
-            torch.manual_seed(s)
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            Mg, Vg, wg, yg, _ = run_diag_gmm_em(X_base, k=k_base, max_iters=20, sub_n=SUB_N, seed=s)
-            torch.cuda.synchronize()
-            _record(f"Diag-GMM Soft-EM (Fixed K={K})", (time.perf_counter() - t0) * 1000.0, X_base, y_base, eval_slice, Mg, Vg, wg, yg)
-
-            torch.manual_seed(s)
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            Mb, Vb, wb, yb, _ = run_diag_gmm_bic(X_base, k_candidates=k_grid, max_iters=18, sub_n=SUB_N, seed=s)
-            torch.cuda.synchronize()
-            _record("Diag-GMM + BIC Sweep (Auto-K)", (time.perf_counter() - t0) * 1000.0, X_base, y_base, eval_slice, Mb, Vb, wb, yb)
-
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            y_frozen = kvars_predict(X_drift, Mk, Vk, wk)
-            torch.cuda.synchronize()
-            _record("  -> kvars_predict on X_drift (Frozen)", (time.perf_counter() - t0) * 1000.0, X_drift, y_drift, eval_slice, Mk, Vk, wk, y_frozen)
-
-            torch.manual_seed(s)
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            M_re, V_re, w_re, y_re, _ = kvars_reproject_step(X_drift, Mk, Vk, wk, em_iters=4, auto_merge=True, sub_n=SUB_N, seed=s)
-            torch.cuda.synchronize()
-            _record("  -> kvars_reproject_step on X_drift", (time.perf_counter() - t0) * 1000.0, X_drift, y_drift, eval_slice, M_re, V_re, w_re, y_re)
+                if label in m_stats:
+                    st = m_stats[label]
+                    st["fit_ms"].append(ms)
+                    st["kf"].append(float(M.shape[0]))
+                    st["ari"].append(adjusted_rand_index(y_ev[eval_slice], assign[eval_slice]))
+                    st["nmi"].append(normalized_mutual_info(y_ev[eval_slice], assign[eval_slice]))
+                    st["nll"].append(diag_gmm_nll(X_ev[eval_slice], M, V, w))
+                    st["mse"].append(evaluate_quantization(X_ev[eval_slice], M, spherical=False))
+                    st["sph_mse"].append(evaluate_quantization(X_ev[eval_slice], M, spherical=True))
 
             del X_base, y_base, X_drift, y_drift
             torch.cuda.empty_cache()
@@ -729,28 +736,32 @@ def benchmark_kvars(args):
             st = m_stats[label]
             print(
                 f"{label:<44} | {mtype:<6} | "
-                f"{_fmt_stat(st['fit_ms'], '.2f', err_mode, 7 if multi else 0, 6 if multi else 0):<{w_ms}} | "
-                f"{_fmt_k(st['kf'], err_mode):<{w_k}} | "
-                f"{_fmt_stat(st['ari'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sc}} | "
-                f"{_fmt_stat(st['nmi'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sc}} | "
-                f"{_fmt_stat(st['nll'], '.3f', err_mode, 7 if multi else 0, 6 if multi else 0):<{w_nll}} | "
-                f"{_fmt_stat(st['mse'], '.3f', err_mode, 8 if multi else 0, 7 if multi else 0):<{w_mse}} | "
-                f"{_fmt_stat(st['sph_mse'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sph}}"
+                f"{fmt_stat(st['fit_ms'], '.2f', err_mode, 7 if multi else 0, 6 if multi else 0):<{w_ms}} | "
+                f"{fmt_k(st['kf'], err_mode):<{w_k}} | "
+                f"{fmt_stat(st['ari'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sc}} | "
+                f"{fmt_stat(st['nmi'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sc}} | "
+                f"{fmt_stat(st['nll'], '.3f', err_mode, 7 if multi else 0, 6 if multi else 0):<{w_nll}} | "
+                f"{fmt_stat(st['mse'], '.3f', err_mode, 8 if multi else 0, 7 if multi else 0):<{w_mse}} | "
+                f"{fmt_stat(st['sph_mse'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sph}}"
             )
 
 
 def benchmark_kfinder(args):
     N, D, K, SUB_N = args.n, args.d, args.k, args.sub_n
     tasks = args.tasks or [1, 2, 3, 4, 5, 6, 7]
-    seeds = _resolve_seeds(args)
+    data_seeds = resolve_seeds(args)
+    algo_seeds = list(range(max(1, args.num_algo_seeds)))
     err_mode = args.err
-    multi = len(seeds) > 1
+    multi_algo = len(algo_seeds) > 1
+    multi = (len(data_seeds) * len(algo_seeds)) > 1
     k_max = max(K * 2, 64)
     k_grid = sorted({max(2, K // 2), max(2, (3 * K) // 4), K, min(k_max, K + max(4, K // 2)), min(k_max, K * 2)})
+    sub_kf = min(SUB_N, 16384)
 
     dummy = torch.randn(min(N, SUB_N), D, device=device)
-    C0, _, _, _ = kfinder_v11(dummy, k_max=k_max, sub_n=min(SUB_N, 16384), seed=args.seed)
-    kfinder_reproject_step(dummy, C0, k_max=k_max, sub_n=min(SUB_N, 16384), seed=args.seed)
+    for pm in ("deterministic", "tangent_noise"):
+        C0, _, _ = kfinder_v11(dummy, k_max=k_max, sub_n=sub_kf, probe_mode=pm)
+        _ = kfinder_reproject_step(dummy, C0, k_max=k_max, sub_n=sub_kf, probe_mode=pm)
     torch.cuda.synchronize()
 
     w_ms = 16 if multi else 8
@@ -758,142 +769,172 @@ def benchmark_kfinder(args):
     w_sc = 15 if multi else 7
     w_mse = 20 if multi else 10
     w_sph = 15 if multi else 9
-    line_w = 44 + w_ms + 4 + w_k + 2 * w_sc + w_mse + w_sph + 21
+    w_sari = 7
+    line_w = 50 + w_ms + 4 + w_k + 2 * w_sc + w_mse + w_sph + 21 + (w_sari + 3 if multi_algo else 0)
 
-    print("=" * line_w)
-    print(f" K-FINDER (AUTO-K SPLIT-HALF KDE CONSENSUS) BENCHMARK (N={N:,} | D={D} | K*={K} | k_max={k_max})")
-    print(f" Hardware: {torch.cuda.get_device_name(0)} | {_seed_desc(seeds, err_mode)}")
-    print("=" * line_w)
+    def _make_kf(pm, met, merge=True, cap=0.95, probes=2, pol=0, ctx_key=None):
+        def _fn(Xb, yb, _Xd, _yd, kb, _kd, _a_s, ctx):
+            C, y, info = kfinder_v11(
+                Xb, k_max=k_max, sub_n=sub_kf, metric=met,
+                polish_steps=pol, robust_cap_q=cap, num_probes=probes,
+                merge_check=merge, probe_mode=pm,
+            )
+            if ctx_key is not None:
+                ctx[ctx_key] = (C, info)
+            return kb, info["k"], Xb, yb, C, y, info
+        return _fn
+
+    def _make_reproj(pm, met, ctx_key):
+        def _fn(_Xb, _yb, Xd, yd, _kb, kd, _a_s, ctx):
+            C_ref, info_ref = ctx[ctx_key]
+            C, y, info = kfinder_reproject_step(
+                Xd, C_ref, k_max=k_max, sub_n=sub_kf, metric=met,
+                robust_cap_q=0.95, probe_mode=pm,
+                ball_scale=info_ref.get("ball_scale"),
+            )
+            return kd, info["k"], Xd, yd, C, y, info
+        return _fn
+
+    def _make_cold(pm, met):
+        def _fn(_Xb, _yb, Xd, yd, _kb, kd, _a_s, _ctx):
+            C, y, info = kfinder_v11(
+                Xd, k_max=k_max, sub_n=sub_kf, metric=met,
+                robust_cap_q=0.95, probe_mode=pm,
+            )
+            return kd, info["k"], Xd, yd, C, y, info
+        return _fn
+
+    print(f" K-FINDER (AUTO-K DET vs TANGENT-NOISE) BENCHMARK (N={N:,} | D={D} | K*={K} | k_max={k_max})")
+    print(f" Hardware: {torch.cuda.get_device_name(0)} | Filter: {args.filter or 'ALL'} | "
+          f"Data={seed_desc(data_seeds, err_mode)} x AlgoSeeds={len(algo_seeds)}")
+    
+
+    probe_modes = [("det", "deterministic"), ("rng", "tangent_noise")]
 
     for tid in tasks:
-        is_sph = (tid == 6)
-        row_names = [
-            f"kfinder_v11 (merge=True, sph={is_sph})",
-            "kfinder_v11 (merge=False, probes=1)",
-            "kfinder_v11 (robust_cap_q=None)",
-            "X-Means (BIC, Pelleg & Moore)",
-            "G-Means (Anderson-Darling)",
-            "Silhouette Sweep (K-Means++)",
-            "  -> kfinder_reproject_step on X_drift",
-        ]
+        eff_metric = "spherical" if tid == 6 else "euclidean"
+        m_tag = "sph" if tid == 6 else "euc"
+
+        runners = []
+        for p_tag, p_mode in probe_modes:
+            runners.extend([
+                (f"kfinder_v11 ({p_tag}, merge=True, {m_tag})",   _make_kf(p_mode, eff_metric, merge=True, cap=0.95, probes=2, ctx_key=(p_tag, "main"))),
+                (f"kfinder_v11 ({p_tag}, merge=False, probes=1)", _make_kf(p_mode, eff_metric, merge=False, cap=0.95, probes=1)),
+                (f"kfinder_v11 ({p_tag}, robust_cap_q=None)",     _make_kf(p_mode, eff_metric, merge=True, cap=None, probes=2)),
+                (f"kfinder_v11 ({p_tag}, poincare, merge=True)",  _make_kf(p_mode, "poincare", merge=True, cap=0.95, probes=2, ctx_key=(p_tag, "poinc"))),
+                (f"kfinder_v11 ({p_tag}, poincare) + pol(3)",     _make_kf(p_mode, "poincare", merge=True, cap=0.95, probes=2, pol=3)),
+            ])
+        runners.extend([
+            ("X-Means (BIC, Pelleg & Moore)", lambda Xb, yb, _Xd, _yd, kb, _kd, a_s, _c: (lambda C, k, y: (kb, k, Xb, yb, C, y, None))(*run_xmeans_bic(Xb, k_max=k_max, sub_n=sub_kf, seed=a_s))),
+            ("G-Means (Anderson-Darling)",    lambda Xb, yb, _Xd, _yd, kb, _kd, a_s, _c: (lambda C, k, y: (kb, k, Xb, yb, C, y, None))(*run_gmeans(Xb, k_max=k_max, sub_n=sub_kf, seed=a_s))),
+            ("Silhouette Sweep (K-Means++)",  lambda Xb, yb, _Xd, _yd, kb, _kd, a_s, _c: (lambda C, k, y: (kb, k, Xb, yb, C, y, None))(*run_silhouette_sweep(Xb, k_candidates=k_grid, sub_n=sub_kf, seed=a_s))),
+        ])
+        for p_tag, p_mode in probe_modes:
+            runners.extend([
+                (f"  -> kfinder_reproject_step ({p_tag}) on X_drift",        _make_reproj(p_mode, eff_metric, (p_tag, "main"))),
+                (f"  -> kfinder_reproject_step ({p_tag}, poinc) on X_drift", _make_reproj(p_mode, "poincare", (p_tag, "poinc"))),
+            ])
         if tid == 5:
-            row_names.append("  -> kfinder_v11 Cold on X_drift")
+            for p_tag, p_mode in probe_modes:
+                runners.extend([
+                    (f"  -> kfinder_v11 Cold ({p_tag}) on X_drift",        _make_cold(p_mode, eff_metric)),
+                    (f"  -> kfinder_v11 Cold ({p_tag}, poinc) on X_drift", _make_cold(p_mode, "poincare")),
+                ])
+
+        candidate_labels = [lbl for lbl, _ in runners]
+        deps = {}
+        for p_tag, _ in probe_modes:
+            deps[f"  -> kfinder_reproject_step ({p_tag}) on X_drift"] = (f"kfinder_v11 ({p_tag}, merge=True, {m_tag})",)
+            deps[f"  -> kfinder_reproject_step ({p_tag}, poinc) on X_drift"] = (f"kfinder_v11 ({p_tag}, poincare, merge=True)",)
+
+        row_names, run_set = _resolve_active(candidate_labels, args.filter, deps)
+        if not row_names:
+            continue
+
+        exec_map = dict(runners)
+        ordered_exec = [lbl for lbl in candidate_labels if lbl in run_set]
+        for p_tag, _ in probe_modes:
+            for dep_lbl, base_lbl in [
+                (f"  -> kfinder_reproject_step ({p_tag}) on X_drift", f"kfinder_v11 ({p_tag}, merge=True, {m_tag})"),
+                (f"  -> kfinder_reproject_step ({p_tag}, poinc) on X_drift", f"kfinder_v11 ({p_tag}, poincare, merge=True)"),
+            ]:
+                if dep_lbl in ordered_exec and ordered_exec.index(base_lbl) > ordered_exec.index(dep_lbl):
+                    ordered_exec.remove(base_lbl)
+                    ordered_exec.insert(ordered_exec.index(dep_lbl), base_lbl)
 
         title = ""
         m_stats = {name: defaultdict(list) for name in row_names}
 
-        def _rec(name, ms, k_star, k_f, X_ev, y_ev, eval_slice, C, assign):
-            sl = eval_slice
-            st = m_stats[name]
-            st["fit_ms"].append(ms)
-            st["k_star"].append(float(k_star))
-            st["kf"].append(float(k_f))
-            st["ari"].append(adjusted_rand_index(y_ev[sl], assign[sl]))
-            st["nmi"].append(normalized_mutual_info(y_ev[sl], assign[sl]))
-            st["mse"].append(evaluate_quantization(X_ev[sl], C, spherical=False))
-            st["sph_mse"].append(evaluate_quantization(X_ev[sl], C, spherical=True))
-
-        for s in seeds:
+        for ds in data_seeds:
             title, X_base, y_base, X_drift, y_drift, k_base, k_drift, meta = generate_labeled_task(
-                tid, N, D, K, drift_scale=args.drift_scale, seed=s
+                tid, N, D, K, drift_scale=args.drift_scale, seed=ds
             )
             eval_slice = slice(0, meta["n_core"]) if meta["outliers"] else slice(None)
+            ds_preds: dict[str, list[torch.Tensor]] = defaultdict(list)
 
-            torch.manual_seed(s)
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            Ck, kf, yk, _ = kfinder_v11(
-                X_base, k_max=k_max, sub_n=min(SUB_N, 16384), spherical=is_sph,
-                robust_cap_q=0.95, num_probes=2, merge_check=True, seed=s,
-            )
-            torch.cuda.synchronize()
-            _rec(row_names[0], (time.perf_counter() - t0) * 1000.0, k_base, kf, X_base, y_base, eval_slice, Ck, yk)
+            for a_s in algo_seeds:
+                ctx: dict = {}
+                for name in ordered_exec:
+                    torch.manual_seed(a_s)
+                    torch.cuda.synchronize()
+                    t0 = time.perf_counter()
+                    k_star, k_f, X_ev, y_ev, C, assign, info = exec_map[name](
+                        X_base, y_base, X_drift, y_drift, k_base, k_drift, a_s, ctx
+                    )
+                    torch.cuda.synchronize()
+                    ms = (time.perf_counter() - t0) * 1000.0
 
-            torch.manual_seed(s)
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            Cnm, k_nm, y_nm, _ = kfinder_v11(
-                X_base, k_max=k_max, sub_n=min(SUB_N, 16384), spherical=is_sph,
-                robust_cap_q=0.95, num_probes=1, merge_check=False, seed=s,
-            )
-            torch.cuda.synchronize()
-            _rec(row_names[1], (time.perf_counter() - t0) * 1000.0, k_base, k_nm, X_base, y_base, eval_slice, Cnm, y_nm)
+                    if name in m_stats:
+                        sl = eval_slice
+                        st = m_stats[name]
+                        st["fit_ms"].append(ms)
+                        st["k_star"].append(float(k_star))
+                        st["kf"].append(float(k_f))
+                        st["ari"].append(adjusted_rand_index(y_ev[sl], assign[sl]))
+                        st["nmi"].append(normalized_mutual_info(y_ev[sl], assign[sl]))
 
-            torch.manual_seed(s)
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            Cnc, k_nc, y_nc, _ = kfinder_v11(
-                X_base, k_max=k_max, sub_n=min(SUB_N, 16384), spherical=is_sph,
-                robust_cap_q=None, num_probes=2, merge_check=True, seed=s,
-            )
-            torch.cuda.synchronize()
-            _rec(row_names[2], (time.perf_counter() - t0) * 1000.0, k_base, k_nc, X_base, y_base, eval_slice, Cnc, y_nc)
+                        is_poinc = "poinc" in name.lower() or (info and info.get("metric") == "poincare")
+                        X_ev_mse = to_softsign_ball(X_ev[sl], ball_scale=(info.get("ball_scale") if info else None))[0] if is_poinc else X_ev[sl]
+                        st["mse"].append(evaluate_quantization(X_ev_mse, C, spherical=False))
+                        st["sph_mse"].append(evaluate_quantization(X_ev[sl], C, spherical=True))
+                        if multi_algo:
+                            ds_preds[name].append(assign[sl])
 
-            torch.manual_seed(s)
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            Cx, kx, yx = run_xmeans_bic(X_base, k_max=k_max, sub_n=min(SUB_N, 16384), seed=s)
-            torch.cuda.synchronize()
-            _rec(row_names[3], (time.perf_counter() - t0) * 1000.0, k_base, kx, X_base, y_base, eval_slice, Cx, yx)
+            if multi_algo:
+                for name in row_names:
+                    sari = _pairwise_seed_ari(ds_preds[name])
+                    if sari is not None:
+                        m_stats[name]["seed_ari"].append(sari)
 
-            torch.manual_seed(s)
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            Cg, kg, yg = run_gmeans(X_base, k_max=k_max, sub_n=min(SUB_N, 16384), seed=s)
-            torch.cuda.synchronize()
-            _rec(row_names[4], (time.perf_counter() - t0) * 1000.0, k_base, kg, X_base, y_base, eval_slice, Cg, yg)
-
-            torch.manual_seed(s)
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            Cs, ks, ys = run_silhouette_sweep(X_base, k_candidates=k_grid, sub_n=min(SUB_N, 16384), seed=s)
-            torch.cuda.synchronize()
-            _rec(row_names[5], (time.perf_counter() - t0) * 1000.0, k_base, ks, X_base, y_base, eval_slice, Cs, ys)
-
-            torch.manual_seed(s)
-            torch.cuda.synchronize()
-            t0 = time.perf_counter()
-            Cr, kr, yr, _ = kfinder_reproject_step(
-                X_drift, Ck, k_max=k_max, sub_n=min(SUB_N, 16384),
-                spherical=is_sph, robust_cap_q=0.95, seed=s,
-            )
-            torch.cuda.synchronize()
-            _rec(row_names[6], (time.perf_counter() - t0) * 1000.0, k_drift, kr, X_drift, y_drift, eval_slice, Cr, yr)
-
-            if tid == 5:
-                torch.manual_seed(s)
-                torch.cuda.synchronize()
-                t0 = time.perf_counter()
-                Cdc, kdc, ydc, _ = kfinder_v11(
-                    X_drift, k_max=k_max, sub_n=min(SUB_N, 16384),
-                    spherical=is_sph, robust_cap_q=0.95, seed=s,
-                )
-                torch.cuda.synchronize()
-                _rec(row_names[7], (time.perf_counter() - t0) * 1000.0, k_drift, kdc, X_drift, y_drift, eval_slice, Cdc, ydc)
-
-            del X_base, y_base, X_drift, y_drift
+            del X_base, y_base, X_drift, y_drift, ds_preds
             torch.cuda.empty_cache()
 
         print(f"\n>>> {title}")
         print("-" * line_w)
         print(
-            f"{'Method':<44} | {'Fit ms':<{w_ms}} | {'K*':<4} | {'K_f':<{w_k}} | "
+            f"{'Method':<50} | {'Fit ms':<{w_ms}} | {'K*':<4} | {'K_f':<{w_k}} | "
             f"{'ARI':<{w_sc}} | {'NMI':<{w_sc}} | {'MSE':<{w_mse}} | {'Sph-MSE':<{w_sph}}"
+            + (f" | {'SeedARI':<{w_sari}}" if multi_algo else "")
         )
         print("-" * line_w)
 
         for name in row_names:
             st = m_stats[name]
             k_star_str = f"{int(round(st['k_star'][0]))}"
+            sari_str = ""
+            if multi_algo:
+                sari_val = sum(st["seed_ari"]) / len(st["seed_ari"]) if st["seed_ari"] else None
+                sari_str = f" | {(f'{sari_val:.4f}' if sari_val is not None else '-'):>{w_sari}}"
             print(
-                f"{name:<44} | "
-                f"{_fmt_stat(st['fit_ms'], '.2f', err_mode, 7 if multi else 0, 6 if multi else 0):<{w_ms}} | "
+                f"{name:<50} | "
+                f"{fmt_stat(st['fit_ms'], '.2f', err_mode, 7 if multi else 0, 6 if multi else 0):<{w_ms}} | "
                 f"{k_star_str:<4} | "
-                f"{_fmt_k(st['kf'], err_mode):<{w_k}} | "
-                f"{_fmt_stat(st['ari'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sc}} | "
-                f"{_fmt_stat(st['nmi'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sc}} | "
-                f"{_fmt_stat(st['mse'], '.4f', err_mode, 9 if multi else 0, 8 if multi else 0):<{w_mse}} | "
-                f"{_fmt_stat(st['sph_mse'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sph}}"
+                f"{fmt_k(st['kf'], err_mode):<{w_k}} | "
+                f"{fmt_stat(st['ari'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sc}} | "
+                f"{fmt_stat(st['nmi'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sc}} | "
+                f"{fmt_stat(st['mse'], '.4f', err_mode, 9 if multi else 0, 8 if multi else 0):<{w_mse}} | "
+                f"{fmt_stat(st['sph_mse'], '.4f', err_mode, 6 if multi else 0, 6 if multi else 0):<{w_sph}}"
+                + sari_str
             )
 
 # =====================================================================
@@ -905,14 +946,17 @@ def main():
 
     parser = argparse.ArgumentParser(description="Complete Benchmark Suite for triton_clusters.py")
     parser.add_argument("--suite", choices=["all", "reproj", "kmeans", "kvars", "kfinder"], default="all")
+    parser.add_argument("-m", "--match", "--filter", dest="filter", type=str, default=None,
+                        help="Regex or substring pattern to filter methods by name (case-insensitive)")
     parser.add_argument("--n", type=int, default=65536, help="Number of data points")
     parser.add_argument("--d", type=int, default=128, help="Feature dimension")
     parser.add_argument("--k", type=int, default=16, help="True number of clusters")
     parser.add_argument("--sub-n", type=int, default=16384, help="Subsample size for Triton engines")
     parser.add_argument("--drift-scale", type=float, default=0.06, help="Drift magnitude")
-    parser.add_argument("--seed", type=int, default=42, help="Base seed")
-    parser.add_argument("--num-seeds", type=int, default=3, help="Number of consecutive seeds starting at --seed")
-    parser.add_argument("--seeds", type=int, nargs="*", default=None, help="Explicit list of seeds (overrides --seed/--num-seeds)")
+    parser.add_argument("--seed", type=int, default=42, help="Base data seed")
+    parser.add_argument("--num-seeds", type=int, default=3, help="Number of consecutive data seeds starting at --seed")
+    parser.add_argument("--seeds", type=int, nargs="*", default=None, help="Explicit list of data seeds (overrides --seed/--num-seeds)")
+    parser.add_argument("--num-algo-seeds", type=int, default=3, help="Algorithm seeds per data seed for seed^2 stability in kfinder")
     parser.add_argument("--err", choices=["std", "sem"], default="std", help="Error bar metric across seeds")
     parser.add_argument("--tasks", type=int, nargs="*", default=None, help="Specific task IDs to run")
     parser.add_argument("--sklearn", action="store_true", help="Include CPU sklearn MiniBatchKMeans baseline")

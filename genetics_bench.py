@@ -1,10 +1,10 @@
 from __future__ import annotations
 import argparse
+from collections import defaultdict
 from pathlib import Path
 import time
 import urllib.request
 import numpy as np
-from scipy.optimize import linear_sum_assignment
 import torch
 import torch.nn.functional as F
 
@@ -13,26 +13,34 @@ from triton_clusters import (
     kmeans_polish,
     kvars_fit,
     kvars_polish,
+    kvars_predict,
     kvars_reproject_step,
     kfinder_v11,
     kfinder_polish,
     kfinder_reproject_step,
 )
+from triton_utils import assign_and_weights, to_softsign_ball
 from cluster_baselines import (
-    adjusted_rand_index,
-    normalized_mutual_info,
     kmeans_pp_init,
     run_lloyd_cublas,
     run_xmeans_bic,
     run_gmeans,
 )
+from bench_utils import (
+    add_seed_args,
+    resolve_seeds,
+    seed_desc,
+    timed_cuda,
+    fmt_stat,
+    fmt_k,
+    score_clustering,
+    pairwise_seed_ari,
+)
 
 DATASETS = {
     "pancreas": {
         "urls": [
-            # Direct Figshare CDN endpoint (bypasses WAF challenge)
             "https://ndownloader.figshare.com/files/24539828",
-            # Official Zenodo Mirror
             "https://zenodo.org/records/18336458/files/human_pancreas_norm_complexBatch.h5ad?download=1",
         ],
         "filename": "human_pancreas_norm_complexBatch.h5ad",
@@ -41,7 +49,6 @@ DATASETS = {
     },
     "immune": {
         "urls": [
-            # Direct Hugging Face LFS mirror (1.92 GB, bypasses Figshare WAF)
             "https://huggingface.co/ctcatlas/BioMod/resolve/main/data/downstream/final_data/Immune_ALL_human.h5ad",
             "https://ndownloader.figshare.com/files/25717328",
         ],
@@ -51,82 +58,12 @@ DATASETS = {
     },
 }
 
-# =====================================================================
-# Evaluation Metrics (ARI, NMI, Hungarian Macro-F1 & Rare-Class Recall)
-# =====================================================================
-
-def hungarian_f1_and_rare_recall(y_true: np.ndarray, y_pred: np.ndarray) -> tuple[float, float]:
-    """
-    Optimal 1-to-1 Hungarian matching from predicted clusters to ground-truth cell types.
-    Noise labels (y_pred < 0, e.g. from HDBSCAN) count as false negatives for recall/F1.
-    """
-    k_true = int(y_true.max()) + 1
-    valid = y_pred >= 0
-    if not valid.any():
-        return 0.0, 0.0
-
-    yp_valid = y_pred[valid]
-    yt_valid = y_true[valid]
-    uniq_p, yp_remap = np.unique(yp_valid, return_inverse=True)
-    k_pred = len(uniq_p)
-
-    cont = np.zeros((k_pred, k_true), dtype=np.int64)
-    np.add.at(cont, (yp_remap, yt_valid), 1)
-    row_ind, col_ind = linear_sum_assignment(-cont)
-
-    true_counts = np.bincount(y_true, minlength=k_true)
-    pred_counts = np.bincount(yp_remap, minlength=k_pred)
-
-    f1s = np.zeros(k_true, dtype=np.float64)
-    recalls = np.zeros(k_true, dtype=np.float64)
-    for r, c in zip(row_ind, col_ind):
-        tp = float(cont[r, c])
-        fn = float(true_counts[c] - tp)
-        fp = float(pred_counts[r] - tp)
-        rec = tp / max(1.0, tp + fn)
-        prec = tp / max(1.0, tp + fp)
-        recalls[c] = rec
-        f1s[c] = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0.0 else 0.0
-
-    n_rare = max(1, k_true // 4)
-    rare_ids = np.argsort(true_counts)[:n_rare]
-    return float(f1s.mean()), float(recalls[rare_ids].mean())
-
-
-def score_clustering(
-    y_true_t: torch.Tensor,
-    y_true_np: np.ndarray,
-    y_pred: torch.Tensor | np.ndarray,
-) -> dict[str, float]:
-    if isinstance(y_pred, np.ndarray):
-        yp_np = y_pred.astype(np.int64)
-        # Map noise (-1) to unique singleton/extra bucket for ARI/NMI or single bucket
-        yp_t = torch.tensor(np.where(yp_np < 0, yp_np.max() + 1 if yp_np.max() >= 0 else 0, yp_np),
-                            device=y_true_t.device, dtype=torch.int64)
-    else:
-        yp_t = y_pred.to(torch.int64)
-        yp_np = yp_t.detach().cpu().numpy()
-
-    k_found = int(len(np.unique(yp_np[yp_np >= 0])))
-    ari = float(adjusted_rand_index(y_true_t, yp_t))
-    nmi = float(normalized_mutual_info(y_true_t, yp_t))
-    macro_f1, rare_rec = hungarian_f1_and_rare_recall(y_true_np, yp_np)
-    return {
-        "k_found": k_found,
-        "ari": ari,
-        "nmi": nmi,
-        "macro_f1": macro_f1,
-        "rare_rec": rare_rec,
-    }
-
 
 # =====================================================================
 # Data Download & Single-Cell Preprocessing
 # =====================================================================
 
-
 def is_valid_h5(path: Path) -> bool:
-    """Verify file exists, is reasonably sized, and begins with HDF5 magic bytes."""
     if not path.is_file() or path.stat().st_size < 1_000_000:
         return False
     try:
@@ -139,74 +76,53 @@ def is_valid_h5(path: Path) -> bool:
 def _download_with_progress(urls: list[str] | str, dst: Path):
     if isinstance(urls, str):
         urls = [urls]
-
     dst.parent.mkdir(parents=True, exist_ok=True)
     if is_valid_h5(dst):
         return
-
-    # Delete broken / partial file if it exists
     if dst.exists():
         dst.unlink()
 
     tmp = dst.with_suffix(".tmp")
     headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
-        ),
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36",
         "Accept": "*/*",
     }
     last_err = None
-
     for url in urls:
         print(f"Downloading {dst.name} from {url} ...")
         if tmp.exists():
             tmp.unlink()
-
         try:
             req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=90) as resp:
                 total = int(resp.headers.get("Content-Length") or 0)
                 done = 0
-                chunk_sz = 1024 * 1024  # 1 MB
-
                 with open(tmp, "wb") as f:
                     while True:
-                        buf = resp.read(chunk_sz)
+                        buf = resp.read(1024 * 1024)
                         if not buf:
                             break
                         f.write(buf)
                         done += len(buf)
                         if total > 0:
-                            pct = 100.0 * done / total
-                            print(
-                                f"\r    Downloading: {pct:5.1f}% ({done / 1e6:,.1f} / {total / 1e6:,.1f} MB)",
-                                end="",
-                                flush=True,
-                            )
+                            print(f"\r    Downloading: {100.0 * done / total:5.1f}% ({done / 1e6:,.1f} / {total / 1e6:,.1f} MB)", end="", flush=True)
                         else:
                             print(f"\r    Downloading: {done / 1e6:,.1f} MB", end="", flush=True)
-
             print()
-
-            # Verify that the downloaded file is actually a valid HDF5 file
             if not is_valid_h5(tmp):
                 with open(tmp, "r", errors="ignore") as f:
                     snippet = f.read(200).replace("\n", " ")
-                raise RuntimeError(f"Server returned non-HDF5 payload (e.g. HTML challenge): '{snippet[:120]}...'")
-
+                raise RuntimeError(f"Non-HDF5 payload: '{snippet[:120]}...'")
             tmp.replace(dst)
             print(f"    Saved successfully to {dst} ({dst.stat().st_size / 1e6:.1f} MB)")
             return
-
         except Exception as e:
             last_err = e
             if tmp.exists():
                 tmp.unlink()
             print(f"\n    [!] Mirror failed ({e}), trying next mirror...")
-
     raise RuntimeError(f"All mirrors failed for {dst}: {last_err}")
+
 
 def load_real_sc_dataset(
     dataset_name: str,
@@ -218,13 +134,7 @@ def load_real_sc_dataset(
     n_hvg: int,
     use_existing_pca: bool,
 ):
-    try:
-        import scanpy as sc
-    except ImportError as e:
-        raise ImportError(
-            "This benchmark requires scanpy + anndata. Install with:\n"
-            "  pip install scanpy anndata leidenalg python-igraph scikit-learn scipy"
-        ) from e
+    import scanpy as sc
 
     if h5ad_path is not None:
         fpath = Path(h5ad_path)
@@ -239,11 +149,9 @@ def load_real_sc_dataset(
 
     print(f"Loading {fpath} ...")
     adata = sc.read_h5ad(fpath)
-
     if lbl_col not in adata.obs.columns:
         raise KeyError(f"Label column '{lbl_col}' not in adata.obs: {list(adata.obs.columns)}")
 
-    # Drop unlabeled / NaN cells if present
     valid_mask = adata.obs[lbl_col].notna() & (adata.obs[lbl_col].astype(str) != "nan")
     if not bool(valid_mask.all()):
         adata = adata[valid_mask].copy()
@@ -264,22 +172,18 @@ def load_real_sc_dataset(
         adata_pca.obsm["X_pca"] = X_pca
     else:
         work = adata.copy()
-        # Normalize if raw integer-like counts appear in .X
         x_sample = work.X[:min(500, work.n_obs)]
         x_max = float(x_sample.max()) if hasattr(x_sample, "max") else float(np.max(x_sample))
         if x_max > 50.0:
             sc.pp.normalize_total(work, target_sum=1e4)
             sc.pp.log1p(work)
-
         try:
             sc.pp.highly_variable_genes(work, n_top_genes=min(n_hvg, work.n_vars), flavor="seurat")
             work = work[:, work.var["highly_variable"]].copy()
         except Exception:
-            # Variance fallback if .X already z-scored/non-standard
             X_dense = work.X.toarray() if hasattr(work.X, "toarray") else np.asarray(work.X)
             top_idx = np.argsort(np.var(X_dense, axis=0))[-min(n_hvg, work.n_vars):]
             work = work[:, top_idx].copy()
-
         sc.pp.scale(work, max_value=10.0)
         sc.tl.pca(work, n_comps=pca_dim, svd_solver="arpack")
         X_pca = np.asarray(work.obsm["X_pca"], dtype=np.float32)
@@ -296,10 +200,6 @@ def load_real_sc_dataset(
     return X_pca, y_true, uniq_labels, batch_ids, uniq_batches, adata_pca
 
 
-# =====================================================================
-# Scanpy / Sklearn Slow Gold-Standard Runners
-# =====================================================================
-
 def _run_leiden(adata_pca, res: float):
     import scanpy as sc
     try:
@@ -307,7 +207,24 @@ def _run_leiden(adata_pca, res: float):
     except TypeError:
         sc.tl.leiden(adata_pca, resolution=res, key_added="leiden_tmp")
     return adata_pca.obs["leiden_tmp"].astype(int).to_numpy()
+def _warmup_all(sub_n: int, D: int, K_star: int, k_max: int, n_kv: int, seed: int, device: torch.device):
+    dum = torch.randn(sub_n, D, device=device, dtype=torch.float32)
+    for m in ["euclidean", "spherical", "poincare"]:
+        Cd, _, inf = kmeans_v11(dum, k=K_star, sub_n=sub_n, metric=m, use_graph=True)
+        kmeans_polish(dum, Cd, steps=5, sub_n=sub_n, metric=m, ball_scale=inf.get("ball_scale"), use_graph=True)
+        for pm in ("deterministic", "tangent_noise"):
+            Ckf, _, inf_kf = kfinder_v11(dum, k_max=k_max, sub_n=sub_n, metric=m, probe_mode=pm)
+            kfinder_polish(dum, Ckf, steps=5, sub_n=sub_n, metric=m, ball_scale=inf_kf.get("ball_scale"))
+            kfinder_reproject_step(dum, Ckf, k_max=k_max, sub_n=sub_n, metric=m, ball_scale=inf_kf.get("ball_scale"), probe_mode=pm)
 
+    dum_kv = dum if n_kv == sub_n else torch.randn(n_kv, D, device=device, dtype=torch.float32)
+    Md, Vd, wd, _, inf_kv = kvars_fit(dum_kv, k_init=max(K_star * 2, 32), sub_n=n_kv)
+    kvars_polish(dum_kv, Md, Vd, wd, steps=5, sub_n=n_kv, rank1=inf_kv.get("rank1"))
+    kvars_reproject_step(dum_kv, Md, Vd, wd, em_iters=4, sub_n=n_kv, rank1_prev=inf_kv.get("rank1"))
+
+    run_lloyd_cublas(dum, K_star, iters=1)
+    kmeans_pp_init(dum, K_star, seed=seed)
+    torch.cuda.synchronize()
 
 def run_benchmark(args):
     import scanpy as sc
@@ -332,106 +249,80 @@ def run_benchmark(args):
     N, D = X_pca.shape
     K_star = len(label_names)
     sub_n = min(N, args.sub_n)
-    seed = args.seed
+    sub_n_kv = min(N, 24576)
+    k_max = max(K_star * 3, 64)
+    seeds = resolve_seeds(args)
+    err_mode = args.err
+    multi = len(seeds) > 1
 
     X_gpu = torch.tensor(X_pca, device=device, dtype=torch.float32).contiguous()
     y_true_t = torch.tensor(y_true_np, device=device, dtype=torch.int64)
 
-    # Warmup Triton CUDA graphs / kernels before timing
-    dum = torch.randn(sub_n, D, device=device, dtype=torch.float32)
-    C_d, _, _ = kmeans_v11(dum, k=K_star, sub_n=sub_n, spherical=False, use_graph=True, seed=seed)
-    kmeans_polish(dum, C_d, steps=5, sub_n=sub_n, spherical=False, use_graph=True, seed=seed)
-    C_ds, _, _ = kmeans_v11(dum, k=K_star, sub_n=sub_n, spherical=True, use_graph=True, seed=seed)
-    kmeans_polish(dum, C_ds, steps=5, sub_n=sub_n, spherical=True, use_graph=True, seed=seed)
-    kfinder_v11(dum, k_max=max(K_star * 2, 48), sub_n=sub_n, seed=seed)
-    M_d, V_d, w_d, _, _ = kvars_fit(dum, k_init=max(K_star * 2, 32), sub_n=min(N, 24576), seed=seed)
-    kvars_polish(dum, M_d, V_d, w_d, steps=5, sub_n=min(N, 24576))
-    run_lloyd_cublas(dum, K_star, iters=1)
-    kmeans_pp_init(dum, K_star, seed=seed)
-    torch.cuda.synchronize()
+    _warmup_all(sub_n, D, K_star, k_max, sub_n_kv, seeds[0], device)
 
-    results = []
+    # -----------------------------------------------------------------
+    # 1. GPU Methods (evaluated across all seeds)
+    # -----------------------------------------------------------------
+    gpu_specs = [
+        ("kmeans_v11 (Graph, unpolished)",      "GPU-Fast", lambda s: kmeans_v11(X_gpu, k=K_star, sub_n=sub_n, metric="euclidean", use_graph=True)[1]),
+        ("kmeans_v11 (Graph, poincare)",        "GPU-Fast", lambda s: kmeans_v11(X_gpu, k=K_star, sub_n=sub_n, metric="poincare", use_graph=True)[1]),
+        ("kmeans_v11 + polish(5)",              "GPU-Fast", lambda s: kmeans_v11(X_gpu, k=K_star, sub_n=sub_n, metric="euclidean", polish_steps=5, use_graph=True)[1]),
+        ("kmeans_v11 (poincare) + pol(5)",      "GPU-Fast", lambda s: kmeans_v11(X_gpu, k=K_star, sub_n=sub_n, metric="poincare", polish_steps=5, use_graph=True)[1]),
+        ("kmeans_v11 (sph=True) + pol(5)",      "GPU-Fast", lambda s: kmeans_v11(X_gpu, k=K_star, sub_n=sub_n, metric="spherical", polish_steps=5, use_graph=True)[1]),
+        ("kfinder_v11 (det, euc) + pol(5)",     "GPU-Auto", lambda s: kfinder_v11(X_gpu, k_max=k_max, sub_n=sub_n, metric="euclidean", polish_steps=5, robust_cap_q=0.95, probe_mode="deterministic")[1]),
+        ("kfinder_v11 (rng, euc) + pol(5)",     "GPU-Auto", lambda s: kfinder_v11(X_gpu, k_max=k_max, sub_n=sub_n, metric="euclidean", polish_steps=5, robust_cap_q=0.95, probe_mode="tangent_noise")[1]),
+        ("kfinder_v11 (det, poinc) + pol(5)",   "GPU-Auto", lambda s: kfinder_v11(X_gpu, k_max=k_max, sub_n=sub_n, metric="poincare", polish_steps=5, robust_cap_q=0.95, probe_mode="deterministic")[1]),
+        ("kfinder_v11 (rng, poinc) + pol(5)",   "GPU-Auto", lambda s: kfinder_v11(X_gpu, k_max=k_max, sub_n=sub_n, metric="poincare", polish_steps=5, robust_cap_q=0.95, probe_mode="tangent_noise")[1]),
+        ("kfinder_v11 (det, sph) + pol(5)",     "GPU-Auto", lambda s: kfinder_v11(X_gpu, k_max=k_max, sub_n=sub_n, metric="spherical", polish_steps=5, probe_mode="deterministic")[1]),
+        ("kfinder_v11 (rng, sph) + pol(5)",     "GPU-Auto", lambda s: kfinder_v11(X_gpu, k_max=k_max, sub_n=sub_n, metric="spherical", polish_steps=5, probe_mode="tangent_noise")[1]),
+        ("kvars_fit (AutoK) + polish(5)",       "GPU-Auto", lambda s: (lambda M, V, w, _y, inf: kvars_polish(X_gpu, M, V, w, steps=5, sub_n=sub_n_kv, rank1=inf.get("rank1"))[3])(*kvars_fit(X_gpu, k_init=max(K_star * 2, 32), auto_merge=True, sub_n=sub_n_kv))),
+        ("K-Means++ + CuBLAS Lloyd (20it)",     "GPU-Base", lambda s: torch.cdist(X_gpu, run_lloyd_cublas(X_gpu, K_star, iters=20, init_C=kmeans_pp_init(X_gpu, K_star, seed=s))).argmin(dim=1)),
+        ("X-Means (BIC)",                       "GPU-Base", lambda s: run_xmeans_bic(X_gpu, k_max=k_max, sub_n=sub_n, seed=s)[2]),
+        ("G-Means (Anderson-Darling)",          "GPU-Base", lambda s: run_gmeans(X_gpu, k_max=k_max, sub_n=sub_n, seed=s)[2]),
+    ]
 
-    def _record(name: str, kind: str, fit_ms: float, y_pred):
+    stats: dict[str, dict[str, list[float]]] = {name: defaultdict(list) for name, _, _ in gpu_specs}
+    preds_by_method: dict[str, list[torch.Tensor | np.ndarray]] = defaultdict(list)
+    meta_kind = {name: kind for name, kind, _ in gpu_specs}
+    ordered_names = [name for name, _, _ in gpu_specs]
+
+    for s in seeds:
+        for name, _, fn in gpu_specs:
+            y_pred, ms = timed_cuda(lambda fn=fn, s=s: fn(s), seed=s)
+            m = score_clustering(y_true_t, y_true_np, y_pred)
+            st = stats[name]
+            st["fit_ms"].append(ms)
+            st["k_found"].append(float(m["k_found"]))
+            st["ari"].append(m["ari"])
+            st["nmi"].append(m["nmi"])
+            st["macro_f1"].append(m["macro_f1"])
+            st["rare_rec"].append(m["rare_rec"])
+            if multi:
+                preds_by_method[name].append(y_pred)
+
+    # -----------------------------------------------------------------
+    # 2. Slow CPU Industry Standards (run once on seeds[0] unless --repeat-slow)
+    # -----------------------------------------------------------------
+    slow_seeds = seeds if args.repeat_slow else [seeds[0]]
+
+    def _rec_slow(name: str, ms: float, y_pred):
+        if name not in stats:
+            ordered_names.append(name)
+            meta_kind[name] = "Slow-Std"
+            stats[name] = defaultdict(list)
         m = score_clustering(y_true_t, y_true_np, y_pred)
-        results.append((name, kind, fit_ms, m))
+        stats[name]["fit_ms"].append(ms)
+        stats[name]["k_found"].append(float(m["k_found"]))
+        stats[name]["ari"].append(m["ari"])
+        stats[name]["nmi"].append(m["nmi"])
+        stats[name]["macro_f1"].append(m["macro_f1"])
+        stats[name]["rare_rec"].append(m["rare_rec"])
+        if multi:
+            preds_by_method[name].append(y_pred)
 
-    # -----------------------------------------------------------------
-    # 1. Fast GPU Triton Methods
-    # -----------------------------------------------------------------
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    C_km, y_km, _ = kmeans_v11(X_gpu, k=K_star, sub_n=sub_n, spherical=False, use_graph=True, seed=seed)
-    torch.cuda.synchronize()
-    _record("kmeans_v11 (Graph, unpolished)", "GPU-Fast", (time.perf_counter() - t0) * 1000.0, y_km)
-
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    C_km2, _, _ = kmeans_v11(X_gpu, k=K_star, sub_n=sub_n, spherical=False, use_graph=True, seed=seed, return_assign=False)
-    _, y_kmp = kmeans_polish(X_gpu, C_km2, steps=5, sub_n=sub_n, spherical=False, use_graph=True, seed=seed)
-    torch.cuda.synchronize()
-    _record("kmeans_v11 + polish(5)", "GPU-Fast", (time.perf_counter() - t0) * 1000.0, y_kmp)
-
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    C_kms, _, _ = kmeans_v11(X_gpu, k=K_star, sub_n=sub_n, spherical=True, use_graph=True, seed=seed, return_assign=False)
-    _, y_kmsp = kmeans_polish(X_gpu, C_kms, steps=5, sub_n=sub_n, spherical=True, use_graph=True, seed=seed)
-    torch.cuda.synchronize()
-    _record("kmeans_v11 (sph=True) + polish(5)", "GPU-Fast", (time.perf_counter() - t0) * 1000.0, y_kmsp)
-
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    Ckf, _, y_kf, _ = kfinder_v11(X_gpu, k_max=max(K_star * 3, 64), sub_n=sub_n, spherical=False, robust_cap_q=0.95, seed=seed)
-    _, y_kfp = kfinder_polish(X_gpu, Ckf, steps=5, sub_n=sub_n, spherical=False, robust_cap_q=0.95, seed=seed)
-    torch.cuda.synchronize()
-    _record("kfinder_v11 (AutoK) + polish(5)", "GPU-Auto", (time.perf_counter() - t0) * 1000.0, y_kfp)
-
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    Ckfs, _, _, _ = kfinder_v11(X_gpu, k_max=max(K_star * 3, 64), sub_n=sub_n, spherical=True, seed=seed)
-    _, y_kfsp = kfinder_polish(X_gpu, Ckfs, steps=5, sub_n=sub_n, spherical=True, seed=seed)
-    torch.cuda.synchronize()
-    _record("kfinder_v11 (AutoK, sph=True)+pol", "GPU-Auto", (time.perf_counter() - t0) * 1000.0, y_kfsp)
-
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    M_kv, V_kv, w_kv, _, _ = kvars_fit(X_gpu, k_init=max(K_star * 2, 32), auto_merge=True, sub_n=min(N, 24576), seed=seed)
-    _, _, _, y_kvp = kvars_polish(X_gpu, M_kv, V_kv, w_kv, steps=5, sub_n=min(N, 24576), seed=seed)
-    torch.cuda.synchronize()
-    _record("kvars_fit (AutoK) + polish(5)", "GPU-Auto", (time.perf_counter() - t0) * 1000.0, y_kvp)
-
-    # -----------------------------------------------------------------
-    # 2. Standard GPU K-Means++ / Auto-K Baselines
-    # -----------------------------------------------------------------
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    C_pp = run_lloyd_cublas(X_gpu, K_star, iters=20, init_C=kmeans_pp_init(X_gpu, K_star, seed=seed))
-    dist_pp = torch.cdist(X_gpu, C_pp)
-    y_pp = dist_pp.argmin(dim=1)
-    torch.cuda.synchronize()
-    _record("K-Means++ + CuBLAS Lloyd (20 it)", "GPU-Base", (time.perf_counter() - t0) * 1000.0, y_pp)
-
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    _, _, y_xm = run_xmeans_bic(X_gpu, k_max=max(K_star * 3, 64), sub_n=sub_n, seed=seed)
-    torch.cuda.synchronize()
-    _record("X-Means (BIC)", "GPU-Base", (time.perf_counter() - t0) * 1000.0, y_xm)
-
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    _, _, y_gm = run_gmeans(X_gpu, k_max=max(K_star * 3, 64), sub_n=sub_n, seed=seed)
-    torch.cuda.synchronize()
-    _record("G-Means (Anderson-Darling)", "GPU-Base", (time.perf_counter() - t0) * 1000.0, y_gm)
-
-    # -----------------------------------------------------------------
-    # 3. Slow Industry Gold Standards (Scanpy Leiden, Full GMM, Ward, HDBSCAN)
-    # -----------------------------------------------------------------
-    # 3a. Scanpy kNN Graph + Leiden
     if not args.skip_scanpy:
         try:
             import scipy.sparse as sp
-
-            # Monkey-patch getnnz onto SciPy sparse arrays so scanpy/pynndescent doesn't crash
             def _compat_getnnz(self, axis=None):
                 if axis is None:
                     return int(self.nnz)
@@ -440,7 +331,6 @@ def run_benchmark(args):
                 if axis == 0:
                     return np.bincount(self.indices, minlength=self.shape[1])
                 raise ValueError(f"axis {axis} out of bounds")
-
             for cls_name in ["csr_array", "csc_array", "coo_array"]:
                 cls = getattr(sp, cls_name, None)
                 if cls is not None and not hasattr(cls, "getnnz"):
@@ -448,85 +338,89 @@ def run_benchmark(args):
 
             t0 = time.perf_counter()
             sc.pp.neighbors(adata_pca, use_rep="X_pca", n_neighbors=15, metric="cosine")
-
-            # Convert obsp matrices to csr_matrix for igraph / leidenalg C-extensions
             for k in ("connectivities", "distances"):
                 if k in adata_pca.obsp and not isinstance(adata_pca.obsp[k], sp.csr_matrix):
                     adata_pca.obsp[k] = sp.csr_matrix(adata_pca.obsp[k])
-
             knn_ms = (time.perf_counter() - t0) * 1000.0
 
             t1 = time.perf_counter()
             y_leid_05 = _run_leiden(adata_pca, 0.5)
-            leid_05_ms = (time.perf_counter() - t1) * 1000.0
-            _record("Scanpy Cosine-kNN + Leiden(0.5)", "Slow-Std", knn_ms + leid_05_ms, y_leid_05)
+            _rec_slow("Scanpy Cosine-kNN + Leiden(0.5)", knn_ms + (time.perf_counter() - t1) * 1000.0, y_leid_05)
 
-            # Typical bioinformatician resolution sweep to tune K / clusters
-            t_sw0 = time.perf_counter()
+            t_sw = time.perf_counter()
             best_ari, best_y = -1.0, y_leid_05
             for res in [0.15, 0.25, 0.4, 0.6, 0.8, 1.0, 1.2, 1.5]:
                 y_cand = _run_leiden(adata_pca, res)
                 sc_ari = score_clustering(y_true_t, y_true_np, y_cand)["ari"]
                 if sc_ari > best_ari:
                     best_ari, best_y = sc_ari, y_cand
-            sweep_ms = (time.perf_counter() - t_sw0) * 1000.0
-            _record("Scanpy Leiden Sweep (oracle best)", "Slow-Std", knn_ms + sweep_ms, best_y)
+            _rec_slow("Scanpy Leiden Sweep (oracle best)", knn_ms + (time.perf_counter() - t_sw) * 1000.0, best_y)
         except Exception as e:
-            import traceback
-            traceback.print_exc()
             print(f"[Warn] Skipping Scanpy Leiden ({e})")
 
-    # 3b. CPU Full-Covariance GMM (captures full rotated gene-gene covariances)
     if not args.skip_full_gmm:
-        try:
-            t0 = time.perf_counter()
-            # Cast to float64 and increase reg_covar from default 1e-6 to 1e-3
-            # to guarantee positive-definite Cholesky decomposition in 64-D space
-            gmm = GaussianMixture(
-                n_components=K_star,
-                covariance_type="full",
-                reg_covar=1e-3,
-                max_iter=100,
-                random_state=seed,
-            )
-            y_gmm_full = gmm.fit_predict(X_pca.astype(np.float64))
-            _record("CPU Full-Cov GMM (K=K*)", "Slow-Std", (time.perf_counter() - t0) * 1000.0, y_gmm_full)
-        except Exception as e:
-            print(f"[Warn] Skipping CPU Full-Cov GMM due to numerical instability: {e}")
+        for s in slow_seeds:
+            try:
+                t0 = time.perf_counter()
+                y_gmm = GaussianMixture(n_components=K_star, covariance_type="full", reg_covar=1e-3, max_iter=100, random_state=s).fit_predict(X_pca.astype(np.float64))
+                _rec_slow("CPU Full-Cov GMM (K=K*)", (time.perf_counter() - t0) * 1000.0, y_gmm)
+            except Exception as e:
+                print(f"[Warn] Skipping CPU Full-Cov GMM: {e}")
+                break
 
-    # 3c. CPU Ward Hierarchical Clustering
     if not args.skip_ward and N <= 40000:
         t0 = time.perf_counter()
         y_ward = AgglomerativeClustering(n_clusters=K_star, linkage="ward").fit_predict(X_pca)
-        _record("CPU Ward Hierarchical (K=K*)", "Slow-Std", (time.perf_counter() - t0) * 1000.0, y_ward)
+        _rec_slow("CPU Ward Hierarchical (K=K*)", (time.perf_counter() - t0) * 1000.0, y_ward)
 
-    # 3d. CPU HDBSCAN (density-based Auto-K)
     try:
         from sklearn.cluster import HDBSCAN
         t0 = time.perf_counter()
         y_hdb = HDBSCAN(min_cluster_size=30, min_samples=10, n_jobs=-1).fit_predict(X_pca)
-        _record("CPU HDBSCAN (AutoK, all cores)", "Slow-Std", (time.perf_counter() - t0) * 1000.0, y_hdb)
+        _rec_slow("CPU HDBSCAN (AutoK, all cores)", (time.perf_counter() - t0) * 1000.0, y_hdb)
     except Exception:
         pass
 
     # -----------------------------------------------------------------
     # Print Main Truth-Table Results
     # -----------------------------------------------------------------
-    w = 114
-    print("\n" + "=" * w)
+    w_ms = 16 if multi else 10
+    w_k = 11 if multi else 4
+    w_sc = 15 if multi else 7
+    w_sari = 7
+    header = (
+        f"{'Method':<36} | {'Type':<8} | {'Fit ms':<{w_ms}} | {'K_f':<{w_k}} | "
+        f"{'ARI':<{w_sc}} | {'NMI':<{w_sc}} | {'MacroF1':<{w_sc}} | {'RareRec':<{w_sc}}"
+        + (f" | {'SeedARI':<{w_sari}}" if multi else "")
+    )
+    line_w = len(header)
+
     print(f" REAL GENETICS TRUTH-TABLE BENCHMARK: {args.dataset.upper()} (N={N:,} | D={D} | K*={K_star})")
-    print(f" Hardware: {torch.cuda.get_device_name(0)} | sub_n={sub_n:,}")
-    print("=" * w)
-    print(f"{'Method':<36} | {'Type':<8} | {'Fit ms':>10} | {'K_f':>4} | {'ARI':>7} | {'NMI':>7} | {'MacroF1':>7} | {'RareRec':>7}")
-    print("-" * w)
-    for name, kind, ms, m in results:
+    print(f" Hardware: {torch.cuda.get_device_name(0)} | sub_n={sub_n:,} | {seed_desc(seeds, err_mode)}")
+    
+    print(header)
+    print("-" * line_w)
+
+    for name in ordered_names:
+        st = stats[name]
+        sari_str = ""
+        if multi:
+            sari = pairwise_seed_ari(preds_by_method[name], device)
+            sari_str = f" | {(f'{sari:.4f}' if sari is not None else '-'):>{w_sari}}"
         print(
-            f"{name:<36} | {kind:<8} | {ms:>10.1f} | {m['k_found']:>4d} | "
-            f"{m['ari']:>7.4f} | {m['nmi']:>7.4f} | {m['macro_f1']:>7.4f} | {m['rare_rec']:>7.4f}"
+            f"{name:<36} | {meta_kind[name]:<8} | "
+            f"{fmt_stat(st['fit_ms'], '.1f', err_mode, 8 if multi else 10, 5 if multi else 0):<{w_ms}} | "
+            f"{fmt_k(st['k_found'], err_mode):<{w_k}} | "
+            f"{fmt_stat(st['ari'], '.4f', err_mode, 6 if multi else 7, 6 if multi else 0):<{w_sc}} | "
+            f"{fmt_stat(st['nmi'], '.4f', err_mode, 6 if multi else 7, 6 if multi else 0):<{w_sc}} | "
+            f"{fmt_stat(st['macro_f1'], '.4f', err_mode, 6 if multi else 7, 6 if multi else 0):<{w_sc}} | "
+            f"{fmt_stat(st['rare_rec'], '.4f', err_mode, 6 if multi else 7, 6 if multi else 0):<{w_sc}}"
+            + sari_str
         )
+    preds_by_method.clear()
 
     # -----------------------------------------------------------------
-    # 4. Cross-Batch / New-Technology Drift Reprojection (if >= 2 batches)
+    # 3. Cross-Batch / New-Technology Drift Reprojection
     # -----------------------------------------------------------------
     if len(batch_names) >= 2:
         order_b = np.argsort(np.bincount(batch_ids))[::-1]
@@ -541,42 +435,134 @@ def run_benchmark(args):
             y_ref_np, y_qry_np = y_true_np[is_ref], y_true_np[is_qry]
             y_ref_t, y_qry_t = y_true_t[is_ref], y_true_t[is_qry]
 
-            # Fit K-Finder and K-Vars on reference technologies
-            Ckf_ref, _, ykf_ref, _ = kfinder_v11(X_ref, k_max=max(K_star * 3, 64), sub_n=min(X_ref.shape[0], sub_n), seed=seed)
-            Ckf_ref, ykf_ref = kfinder_polish(X_ref, Ckf_ref, steps=5, sub_n=min(X_ref.shape[0], sub_n), seed=seed)
+            q_counts = np.bincount(y_qry_np, minlength=K_star)
+            present_q = np.where(q_counts > 0)[0]
+            n_rare_q = max(1, len(present_q) // 4)
+            q_rare_ids = present_q[np.argsort(q_counts[present_q])[:n_rare_q]]
+            q_rare_summary = ", ".join(f"{label_names[i]}:{q_counts[i]}" for i in q_rare_ids)
+            n_absent_q = int((q_counts == 0).sum())
 
-            Mkv_ref, Vkv_ref, wkv_ref, ykv_ref, _ = kvars_fit(X_ref, k_init=max(K_star * 2, 32), sub_n=min(X_ref.shape[0], 24576), seed=seed)
+            drift_rows = []
+            for p_tag in ("det", "rng"):
+                drift_rows.extend([
+                    (f"kfinder_v11 ({p_tag}, euc)",         "Ref"),
+                    (f"  -> Frozen ({p_tag}, euc)",         "Query"),
+                    (f"  -> kfinder_reproj ({p_tag}, euc)", "Query"),
+                    (f"kfinder_v11 ({p_tag}, poinc)",       "Ref"),
+                    (f"  -> Frozen ({p_tag}, poinc)",       "Query"),
+                    (f"  -> kfinder_reproj ({p_tag}, poinc)", "Query"),
+                    (f"kfinder_v11 ({p_tag}, sph)",         "Ref"),
+                    (f"  -> Frozen ({p_tag}, sph)",         "Query"),
+                    (f"  -> kfinder_reproj ({p_tag}, sph)", "Query"),
+                ])
+            drift_rows.extend([
+                ("kvars_fit (Ref Fit)",         "Ref"),
+                ("  -> kvars_predict (Frozen)", "Query"),
+                ("  -> kvars_reproject_step",   "Query"),
+            ])
+            d_stats = {lbl: defaultdict(list) for lbl, _ in drift_rows}
+            d_preds: dict[str, list[torch.Tensor]] = defaultdict(list)
 
-            # Frozen transfer on unseen batches vs Warm Reprojection
-            y_kf_frozen = torch.cdist(X_qry, Ckf_ref).argmin(dim=1)
-            t0 = time.perf_counter()
-            Ckf_rep, _, y_kf_rep, _ = kfinder_reproject_step(X_qry, Ckf_ref, k_max=max(K_star * 3, 64), sub_n=min(X_qry.shape[0], sub_n), seed=seed)
-            torch.cuda.synchronize()
-            kf_rep_ms = (time.perf_counter() - t0) * 1000.0
-
-            t0 = time.perf_counter()
-            _, _, _, y_kv_rep, _ = kvars_reproject_step(X_qry, Mkv_ref, Vkv_ref, wkv_ref, em_iters=4, sub_n=min(X_qry.shape[0], 24576), seed=seed)
-            torch.cuda.synchronize()
-            kv_rep_ms = (time.perf_counter() - t0) * 1000.0
-
-            print("\n" + "=" * w)
-            print(f" CROSS-BATCH DRIFT TEST: Fit on {n_ref_b} ref batches ({is_ref.sum():,} cells) -> Unseen {len(batch_names) - n_ref_b} batches ({is_qry.sum():,} cells)")
-            print("=" * w)
-            print(f"{'Method':<36} | {'Split':<8} | {'Fit ms':>10} | {'K_f':>4} | {'ARI':>7} | {'NMI':>7} | {'MacroF1':>7} | {'RareRec':>7}")
-            print("-" * w)
-            for label, sp, ms, yt_t, yt_np, yp in [
-                ("kfinder_v11 (Ref Fit)",       "Ref",   0.0,       y_ref_t, y_ref_np, ykf_ref),
-                ("  -> Frozen on Held-out",     "Query", 0.0,       y_qry_t, y_qry_np, y_kf_frozen),
-                ("  -> kfinder_reproject_step", "Query", kf_rep_ms, y_qry_t, y_qry_np, y_kf_rep),
-                ("kvars_fit (Ref Fit)",         "Ref",   0.0,       y_ref_t, y_ref_np, ykv_ref),
-                ("  -> kvars_reproject_step",   "Query", kv_rep_ms, y_qry_t, y_qry_np, y_kv_rep),
-            ]:
+            def _rec_drift(lbl: str, ms: float, yt_t, yt_np, yp):
                 m = score_clustering(yt_t, yt_np, yp)
-                print(
-                    f"{label:<36} | {sp:<8} | {ms:>10.1f} | {m['k_found']:>4d} | "
-                    f"{m['ari']:>7.4f} | {m['nmi']:>7.4f} | {m['macro_f1']:>7.4f} | {m['rare_rec']:>7.4f}"
-                )
+                st = d_stats[lbl]
+                st["fit_ms"].append(ms)
+                st["k_found"].append(float(m["k_found"]))
+                st["ari"].append(m["ari"])
+                st["nmi"].append(m["nmi"])
+                st["macro_f1"].append(m["macro_f1"])
+                st["rare_rec"].append(m["rare_rec"])
+                if multi:
+                    d_preds[lbl].append(yp)
 
+            sub_ref = min(X_ref.shape[0], sub_n)
+            sub_qry = min(X_qry.shape[0], sub_n)
+            sub_ref_kv = min(X_ref.shape[0], 24576)
+            sub_qry_kv = min(X_qry.shape[0], 24576)
+            for s in seeds:
+                for p_tag, p_mode in [("det", "deterministic"), ("rng", "tangent_noise")]:
+                    torch.manual_seed(s)
+                    Ckf_e, ykf_e, _ = kfinder_v11(X_ref, k_max=k_max, sub_n=sub_ref, metric="euclidean", polish_steps=5, probe_mode=p_mode)
+                    _rec_drift(f"kfinder_v11 ({p_tag}, euc)", 0.0, y_ref_t, y_ref_np, ykf_e)
+
+                    y_frz_e, frz_e_ms = timed_cuda(lambda: torch.cdist(X_qry, Ckf_e).argmin(dim=1))
+                    _rec_drift(f"  -> Frozen ({p_tag}, euc)", frz_e_ms, y_qry_t, y_qry_np, y_frz_e)
+
+                    (_, y_rep_e, _), rep_e_ms = timed_cuda(
+                        lambda: kfinder_reproject_step(X_qry, Ckf_e, k_max=k_max, sub_n=sub_qry, metric="euclidean", probe_mode=p_mode), seed=s
+                    )
+                    _rec_drift(f"  -> kfinder_reproj ({p_tag}, euc)", rep_e_ms, y_qry_t, y_qry_np, y_rep_e)
+
+                    torch.manual_seed(s)
+                    Ckf_p, ykf_p, inf_kp = kfinder_v11(X_ref, k_max=k_max, sub_n=sub_ref, metric="poincare", polish_steps=5, probe_mode=p_mode)
+                    bs_p = inf_kp["ball_scale"]
+                    _rec_drift(f"kfinder_v11 ({p_tag}, poinc)", 0.0, y_ref_t, y_ref_np, ykf_p)
+
+                    y_frz_p, frz_p_ms = timed_cuda(
+                        lambda: assign_and_weights(to_softsign_ball(X_qry, ball_scale=bs_p)[0], None, Ckf_p, None, metric="poincare", compute_dist2=False)[0]
+                    )
+                    _rec_drift(f"  -> Frozen ({p_tag}, poinc)", frz_p_ms, y_qry_t, y_qry_np, y_frz_p)
+
+                    (_, y_rep_p, _), rep_p_ms = timed_cuda(
+                        lambda: kfinder_reproject_step(X_qry, Ckf_p, k_max=k_max, sub_n=sub_qry, metric="poincare", ball_scale=bs_p, probe_mode=p_mode), seed=s
+                    )
+                    _rec_drift(f"  -> kfinder_reproj ({p_tag}, poinc)", rep_p_ms, y_qry_t, y_qry_np, y_rep_p)
+
+                    torch.manual_seed(s)
+                    Ckf_s, ykf_s, _ = kfinder_v11(X_ref, k_max=k_max, sub_n=sub_ref, metric="spherical", polish_steps=5, probe_mode=p_mode)
+                    _rec_drift(f"kfinder_v11 ({p_tag}, sph)", 0.0, y_ref_t, y_ref_np, ykf_s)
+
+                    y_frz_s, frz_s_ms = timed_cuda(lambda: (F.normalize(X_qry, dim=-1) @ F.normalize(Ckf_s, dim=-1).T).argmax(dim=1))
+                    _rec_drift(f"  -> Frozen ({p_tag}, sph)", frz_s_ms, y_qry_t, y_qry_np, y_frz_s)
+
+                    (_, y_rep_s, _), rep_s_ms = timed_cuda(
+                        lambda: kfinder_reproject_step(X_qry, Ckf_s, k_max=k_max, sub_n=sub_qry, metric="spherical", probe_mode=p_mode), seed=s
+                    )
+                    _rec_drift(f"  -> kfinder_reproj ({p_tag}, sph)", rep_s_ms, y_qry_t, y_qry_np, y_rep_s)
+
+                torch.manual_seed(s)
+                Mkv_r, Vkv_r, wkv_r, _, inf_kv = kvars_fit(X_ref, k_init=max(K_star * 2, 32), sub_n=sub_ref_kv)
+                Mkv_r, Vkv_r, wkv_r, ykv_r = kvars_polish(X_ref, Mkv_r, Vkv_r, wkv_r, steps=5, sub_n=sub_ref_kv, rank1=inf_kv.get("rank1"))
+                _rec_drift("kvars_fit (Ref Fit)", 0.0, y_ref_t, y_ref_np, ykv_r)
+
+                y_kv_frz, kv_frz_ms = timed_cuda(
+                    lambda: kvars_predict(X_qry, Mkv_r, Vkv_r, wkv_r, rank1=inf_kv.get("rank1"))
+                )
+                _rec_drift("  -> kvars_predict (Frozen)", kv_frz_ms, y_qry_t, y_qry_np, y_kv_frz)
+
+                (_, _, _, y_kv_rep, _), kv_rep_ms = timed_cuda(
+                    lambda: kvars_reproject_step(X_qry, Mkv_r, Vkv_r, wkv_r, em_iters=4, sub_n=sub_qry_kv, rank1_prev=inf_kv.get("rank1")),
+                    seed=s,
+                )
+                _rec_drift("  -> kvars_reproject_step", kv_rep_ms, y_qry_t, y_qry_np, y_kv_rep)
+
+            d_header = (
+                f"{'Method':<36} | {'Split':<8} | {'Fit ms':<{w_ms}} | {'K_f':<{w_k}} | "
+                f"{'ARI':<{w_sc}} | {'NMI':<{w_sc}} | {'MacroF1':<{w_sc}} | {'RareRec':<{w_sc}}"
+                + (f" | {'SeedARI':<{w_sari}}" if multi else "")
+            )
+            
+            print(f" CROSS-BATCH DRIFT TEST: {n_ref_b} ref batches ({is_ref.sum():,} cells) -> {len(batch_names) - n_ref_b} unseen ({is_qry.sum():,} cells)")
+            print(f" Query present={len(present_q)}/{K_star} (absent={n_absent_q}) | Rarest present: [{q_rare_summary}]")
+            
+            print(d_header)
+            print("-" * len(d_header))
+            for lbl, sp in drift_rows:
+                st = d_stats[lbl]
+                sari_str = ""
+                if multi:
+                    sari = pairwise_seed_ari(d_preds[lbl], device)
+                    sari_str = f" | {(f'{sari:.4f}' if sari is not None else '-'):>{w_sari}}"
+                print(
+                    f"{lbl:<36} | {sp:<8} | "
+                    f"{fmt_stat(st['fit_ms'], '.1f', err_mode, 8 if multi else 10, 5 if multi else 0):<{w_ms}} | "
+                    f"{fmt_k(st['k_found'], err_mode):<{w_k}} | "
+                    f"{fmt_stat(st['ari'], '.4f', err_mode, 6 if multi else 7, 6 if multi else 0):<{w_sc}} | "
+                    f"{fmt_stat(st['nmi'], '.4f', err_mode, 6 if multi else 7, 6 if multi else 0):<{w_sc}} | "
+                    f"{fmt_stat(st['macro_f1'], '.4f', err_mode, 6 if multi else 7, 6 if multi else 0):<{w_sc}} | "
+                    f"{fmt_stat(st['rare_rec'], '.4f', err_mode, 6 if multi else 7, 6 if multi else 0):<{w_sc}}"
+                    + sari_str
+                )
 
 def main():
     p = argparse.ArgumentParser(description="Real Single-Cell Genetics Truth-Table Benchmark")
@@ -592,7 +578,8 @@ def main():
     p.add_argument("--skip-full-gmm", action="store_true")
     p.add_argument("--skip-ward", action="store_true")
     p.add_argument("--skip-scanpy", action="store_true")
-    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--repeat-slow", action="store_true", help="Re-run slow CPU baselines for every seed")
+    add_seed_args(p, default_seed=42, default_num_seeds=5)
     args = p.parse_args()
     run_benchmark(args)
 
